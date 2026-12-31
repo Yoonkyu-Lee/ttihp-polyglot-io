@@ -2,6 +2,8 @@
 
 Status: draft. Frozen by the git tag `freeze`. Numbers marked *(target)* are not measured on the final design.
 
+One rule settles everything that happens in the same clock: **in clock n every part reads the state as it was at the start of the clock, and all changes take effect at its end.** The exceptions are listed under *Same clock*.
+
 Four threads share one execution unit. A thread executes one instruction every 4 clocks, always on its own clock. `WAIT`, `PUT` and `GET` repeat every 4 clocks until they can finish; nothing else ever takes longer. Each thread also owns one serial port that moves bits on exact clocks, without the thread.
 
 | Resource | Size |
@@ -30,15 +32,23 @@ One numbering is used everywhere.
 | 30 | `ABT` | the port's gate has closed |
 | 31 | `BUSY` | the port is sending, or has a word or a scheduled output waiting |
 
-After reset every `uio` pin is released and every `uo` pin is 1.
+After reset every `uio` pin is released and every `uo` pin is 1. Driving a pin sets level and direction in the same clock. The level bit of a released pin is not defined. Writing an input or an index above 23, and releasing a `uo` pin, do nothing. Ports read indices 24-31 as 0.
 
-**Open drain.** On a `uio` pin set to open drain, writing 1 releases the pin. This holds for every way of writing it, and is applied when the write happens.
+**Open drain.** On a `uio` pin set to open drain, writing 1 releases the pin, whoever writes it. Changing the setting does not change the pin until it is written again.
 
-**Ownership.** While a port's transmitter is enabled, it owns its output pin: thread writes to that pin do nothing. If several ports name the same pin, the lowest-numbered port owns it. A pin keeps its level and direction when its owner lets go.
+**Ownership.** The owner of a pin is the lowest-numbered port whose transmitter is enabled and whose output index is that pin. Only the owner changes an owned pin; writes by threads and other ports do nothing. A pin keeps its level and direction when its owner changes.
+
+**Edges.** A pin shows an edge in clock n when its level differs from its level in clock n - 1. The filter of a `ui` or `uio` pin with length f works on the synchronized pad `s`:
+
+```text
+if s == level:       count = 0
+elif count >= f:     level = s; count = 0      # the new level is used in this same clock
+else:                count = count + 1
+```
 
 ## Encoding
 
-`op` is bits 31:28. Reserved encodings do nothing and take one slot. `b` is register `rb` when bit 18 is 0, or the immediate when bit 18 is 1.
+`op` is bits 31:28. A field with the same name has the same position in every instruction unless given again. Reserved encodings do nothing and take one slot; other unused bits are ignored. Arithmetic is modulo 2^16, instruction addresses modulo 1024, `imm8` is zero-extended. `b` is register `rb` when bit 18 is 0, or the immediate when bit 18 is 1.
 
 | op | Mnemonic | Fields | Effect |
 |---|---|---|---|
@@ -47,7 +57,7 @@ After reset every `uio` pin is released and every `uo` pin is 1.
 | 2 | `CRCL CRCR REV` | same | fn 0-2. `CRCL`: `(ra << 1) ^ (ra[15] ? b : 0)`. `CRCR`: `(ra >> 1) ^ (ra[0] ? b : 0)`. `REV`: `b` with its 16 bits reversed |
 | 3 | `LD` | rd, ra, offset 9:0 | `rd = data[(ra + offset) mod 1024]` |
 | 4 | `ST` | ra, rb, offset 9:0 | `data[(ra + offset) mod 1024] = rb` |
-| 5 | `IN` | rd, source 2:0 | 0 `PINS` {uio, ui}; 1 `UO`; 2 `NOW`; 3 `STAMP`; 4 `FLAGS`: indices 26-31 in bits 2-7; 5 `TID` thread number |
+| 5 | `IN` | rd, source 2:0 | 0 `PINS` {uio, ui}; 1 `UO`; 2 `NOW`; 3 `STAMP`; 4 `FLAGS`: indices 26-31 in bits 2-7; 5 `TID` thread number. Other bits are 0 |
 | 6 | `OUT` | ra, mask 15:8, group 1:0 | for each mask bit k: 0 `UIO`: drive `uio[k] = ra[k]`; 1 `UO`: `uo[k] = ra[k]`; 2 `REL`: release `uio[k]` |
 | 7 | `BEQ BNE BLT BGE BANY BNONE BPIN` | cond 27:25, ra 24:22, rb 21:19, imm? 18, imm8 17:10, target 9:0 | cond 0-5: jump if `ra == b`, `!=`, `<`, `>=` (unsigned), `(ra & b) != 0`, `(ra & b) == 0`. cond 6: index 21:17, level 16; jump if the pin has that level |
 | 8 | `JMP` | rd 27:25, ra 24:22, imm? 18, link 17, target 9:0 | jump to `target` (bit 18 = 1) or to `ra` as it was before the instruction. With link, `rd` = address of the next instruction |
@@ -72,8 +82,8 @@ If cancel is on and the thread's cancel condition (`CFG CANCEL`) is true in a sl
 | sub | Mnemonic | Effect |
 |---|---|---|
 | 0 | `CFG arg, b` | write configuration word `arg` |
-| 1 | `PUT b, n` | arg = n - 1. Hand the port a word of n bits (1-16). Repeats while `TXE` is 0. While `ABT` is 1 the word is discarded at once |
-| 2 | `SCHED b, v` | at time `b`, set the port's output pin: v = arg[1:0]: 0 low, 1 high, 2 release. Replaces a waiting schedule. Discarded while `ABT` is 1 or the transmitter is off |
+| 1 | `PUT b, n` | arg = n - 1. Hand the port a word of n bits (1-16). Discarded if `ABT` is 1 or the transmitter is off; otherwise repeats while `TXE` is 0 |
+| 2 | `SCHED b, v` | at time `b`, set the port's output pin: v = arg[1:0]: 0 low, 1 high, 2 release. Replaces a waiting schedule. Discarded if `ABT` is 1 or the transmitter is off |
 | 3 | `GET rd` | arg[0] = 0, rd 27:25. Take the received word. Repeats while `RXF` is 0 |
 | 3 | `CLR what` | arg[0] = 1. arg[1]: reset the transmit side. arg[2]: reset the receive side. arg[3]: clear `OVF`, `UDF` and `ABT` only |
 
@@ -81,33 +91,77 @@ If cancel is on and the thread's cancel condition (`CFG CANCEL`) is true in a sl
 
 | Word | Scope | Bits |
 |---|---|---|
-| 0 `FILTUI`, 1 `FILTUIO` | chip | 15:8 which pins to change, 1:0 filter length n. A level counts only after n + 1 equal clocks; this delays the pin by n clocks |
+| 0 `FILTUI`, 1 `FILTUIO` | chip | 15:8 which pins to change, 1:0 filter length f |
 | 2 `OD` | chip | 15:8 which `uio` pins to change, 7:0 open drain |
 | 3 `CANCEL` | thread | 5 level, 4:0 index |
-| 4 `TX` | port | 15 enable, 14 msb first, 13 source (0 timer, 1 edge), 12:11 edge (0 falling, 1 rising, 2 both), 10:6 clock index, 1:0 first bit |
+| 4 `TX` | port | 15 enable, 14 msb first, 13 source (0 timer, 1 edge), 12:11 edge (0 falling, 1 rising, 2-3 both), 10:6 clock index, 0 early |
 | 5 `RX` | port | 15 enable, 14 msb first, 13 source, 12:11 edge, 10:6 clock index, 4:0 data index |
-| 6 `CTL` | port | 15:12 receive length - 1, 11:7 output pin (8-23), 6 gate enable, 5 open level, 4:0 gate index |
-| 7 `TPER`, 8 `RPER` | port | bit period in clocks - 1 |
+| 6 `CTL` | port | 15:12 receive length - 1, 11:7 output index, 6 gate enable, 5 open level, 4:0 gate index |
+| 7 `TPER`, 8 `RPER` | port | bit period P in clocks - 1 (P is 1-65536) |
 
-Every configuration word is 0 after reset. Clock, data and gate indices must be 0-23. Writing `TX` or `TPER` resets the transmit side, `RX` or `RPER` the receive side, `CTL` both. Resetting the transmit side drops the word being sent, the waiting word and the schedule, and clears `UDF` and `ABT`; the pin keeps its state. Resetting the receive side drops the partial word and the received word, and clears `OVF`.
+Every configuration word is 0 after reset. Writing `TX` or `TPER`, or `CLR` arg[1], resets the transmit side: the word being sent, the waiting word, the schedule, `UDF` and `ABT` are gone, and the pin keeps its state. Writing `RX` or `RPER`, or `CLR` arg[2], resets the receive side: the partial word, the received word and `OVF` are gone. Writing `CTL` resets both. Other `CFG` and `CLR` forms do not touch the port.
 
 ## Ports
 
+A port is one word buffer and one shifter in each direction. The text says what it is for; the code decides.
+
 **Bit order.** With msb first, a word of n bits is sent from bit n - 1 down to bit 0, and a received word has its first bit in bit n - 1. Otherwise bit 0 comes first. Unused high bits of a received word are 0.
 
-**Transmit, edge source.** Each selected edge of the clock pin moves to the next bit. After the last bit, the edge starts the waiting word; if there is none, `UDF` is set, the port is idle and the pin keeps its last level. An idle port treats a new word by the *first bit* setting: 0, wait for the next edge; 1, drive the first bit at once; 2, drive it at once and ignore the next edge.
+**Gate.** With the gate enabled the port works only while the gate pin has the open level. When the gate closes, everything unfinished is dropped and `ABT` is set. `ABT` stays until cleared and blocks `PUT` and `SCHED`, so a word written too late for one transfer can never appear in the next. A word put in while the gate is closed and `ABT` is 0 waits for the gate.
 
-**Transmit, timer source.** An idle port drives the first bit at once, then moves on every bit period. A waiting word follows the last bit without a gap. `UDF` is not used.
+```text
+open    = gate disabled, or the gate pin has the open level
+closing = not open, and it was open in the previous clock    # never in the clock after reset or a CTL write
+```
 
-**Receive, edge source.** Each selected edge samples the data pin as it is in the clock that shows the edge. The last bit of a word moves it to the buffer. If the buffer is still full, the new word is dropped and `OVF` is set; a `GET` in the same clock makes room.
+**Transmit.** `TXE` = not `full`. `BUSY` = `active` or `full` or `scheduled`. `left` counts the bits after the one on the pin, so the last bit lasts until the next edge or a full period.
 
-**Receive, timer source.** The selected edge of the clock pin starts a word. The first sample is half a bit period later, the others follow every bit period. With a single edge selected, if the clock pin has gone back to its old level at the first sample, the word is abandoned. Edges are ignored until the word ends.
+```text
+edge   = enabled, open, source is edge, and the clock pin shows a selected edge
+expire = enabled, open, source is timer, active, and timer == 0
+ask    = (edge or expire) and (not active or left == 0)
+load   = enabled, open, full, and (ask, or not active and (source is timer, or early, or owed))
 
-`STAMP` is `now` in the clock that showed the latest selected receive edge.
+if load:                  active = 1; full = 0; owed = 0; left = n - 1; timer = P - 1; drive the first bit
+elif ask:                 active = 0; if edge: UDF = 1; owed = 1
+elif edge or expire:      left = left - 1; timer = P - 1; drive the next bit
+elif active:              timer = timer - 1
+if the clock pin shows an edge that is not selected:  owed = 0
 
-**Gate.** With the gate enabled the port works only while the gate pin has the open level. In the clock that shows the gate closed, the port releases its output pin (a `uo` pin keeps its level), drops the word being sent, the waiting word, the schedule and the partial received word, and sets `ABT`. A complete received word stays. The pin stays released until the gate is open and a new bit or schedule drives it. `ABT` stays until cleared, so a word written too late for one transfer can never appear in the next. A gate that is already closed when `CTL` is written does not set `ABT`. A word may be put in while the gate is closed; it waits for the gate.
+if scheduled and open and signed16(now - time) >= 0:  scheduled = 0; drive the scheduled value
+if not open:              active = 0; owed = 0; release the output pin
+if closing:               full = 0; scheduled = 0; ABT = 1
+```
 
-**Same clock.** For the output pin: gate closed, then schedule, then shifted bit. For flags: setting wins over clearing. For `PUT` against a closing gate: the word is discarded. For a word that arrives in the clock of the edge that needed it: `UDF` is set and the word is treated as new to an idle port.
+A later line wins over an earlier one for the pin; a shifted bit hidden by a schedule is lost, and the shifter goes on. `owed` means that an edge has asked in vain and the clock pin has not gone back since: a word that comes a little late is still driven at once instead of one bit late.
+
+**Receive.** `RXF` = `full`.
+
+```text
+edge   = enabled, open, and the clock pin shows a selected edge
+start  = edge, source is timer, not active
+sample = edge if the source is edge; otherwise enabled, open, active, and timer == 0
+
+if start:                 active = 1; count = 0; timer = floor((P - 1) / 2); STAMP = now
+elif sample:
+    if source is edge:    STAMP = now
+    if source is timer, count == 0, one edge selected, and the clock pin is back at its level before that edge:
+                          active = 0                                    # false start
+    else:                 store the data pin as the next bit; count = count + 1; timer = P - 1
+        if count == n:    active = 0; count = 0
+                          if full and no GET takes it in this clock:  OVF = 1    # the new word is dropped
+                          else:  buffer = word; full = 1
+elif active:              timer = timer - 1
+if not open:              active = 0; count = 0
+```
+
+**Same clock.** Only one thread executes in a clock, so port instructions never meet each other. Against the port's own events in clock n:
+
+- `PUT` and `GET` look at `TXE`, `RXF` and `ABT` at the start of the clock. A word put in clock n can be loaded from clock n + 1 on.
+- `PUT` or `SCHED` in the clock of a closing gate is discarded.
+- A schedule that is due in the clock of a new `SCHED` still happens; the new one counts from clock n + 1 on.
+- A reset of a side wins over all other changes of that side in that clock, including a shifted or scheduled bit. A closing gate still releases the pin, and still sets `ABT` unless the reset came from writing `CTL`.
+- With `CLR` arg[3], an event that sets a flag wins.
 
 ## Exact clocks
 
@@ -116,18 +170,18 @@ Every configuration word is 0 after reset. Clock, data and gate indices must be 
 | Event | Clock |
 |---|---|
 | Thread t executes | n = 3 + t + 4k |
-| Pad level seen in clock n | the pad at the rising edge that starts clock n - 1, plus the filter length |
+| Pad level seen in clock n, filter length f | the pad at the rising edge that starts clock n - 1 - f |
 | Thread writes a pin in clock n | pad changes at the edge that ends clock n |
-| Register or data memory written in clock n | visible to the next instruction of any thread |
+| Register or data memory written in clock n | the next instruction of any thread sees it; a load right after a store gives the stored value |
 | Edge or closed gate seen in clock n | port output changes at the edge that ends clock n |
-| `PUT` in clock n, idle port, first bit "at once" | pad changes at the edge that ends clock n + 1 |
-| `SCHED` in clock n for time t | pad changes at the edge that ends clock max(t, n + 1); a time up to 32767 clocks in the past counts as now |
+| `PUT` in clock n, idle port that loads at once | first bit at the edge that ends clock n + 1; with the timer source, bit i follows iP clocks later |
+| `SCHED` in clock n for time t | pad changes at the edge that ends clock t, or n + 1 if t is not later than that. A time more than 32768 clocks ahead counts as past |
 | Start edge seen in clock n, period P | samples in clocks n + 1 + floor((P - 1) / 2) + iP |
 
-So an external edge reaches a port output after 2 to 3 clocks, plus one if the synchronizer resolves late, and a thread output 0 to 3 clocks after that.
+So, without a filter, an external edge reaches a port output after 2 to 3 clocks, plus one if the synchronizer resolves late, and a thread output 0 to 3 clocks after that.
 
 ## Reset and loading
 
-`rst_n` low resets everything except the memories and registers. If `ui7` is 0 when reset ends, thread t starts at address 256t. The memories are undefined after power-up, so the first reset must have `ui7` = 1.
+`rst_n` low resets everything except the memories and registers. Hold it, and `ui7`, for at least 8 clocks, and keep `ui7` for 4 clocks after it. If `ui7` is 0 when reset ends, thread t starts at address 256t. The memories are undefined after power-up, so the first reset must have `ui7` = 1.
 
 If `ui7` is 1 when reset ends, the threads stay stopped and the chip loads: each rising edge of `ui1` shifts in `ui0`, msb first, 32 bits per word. Words 0-1023 go to program memory, words 1024-2047 to data memory (low 16 bits). Loading may stop after any word. Hold `ui0` from 1 clock before to 2 clocks after the edge, and `ui1` high and low for at least 2 clocks each. Then reset again with `ui7` = 0. After reset all pins, including `ui0`, `ui1` and `ui7`, belong to the firmware.
