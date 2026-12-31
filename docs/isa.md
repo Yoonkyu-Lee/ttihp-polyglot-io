@@ -177,6 +177,7 @@ if not open:              active = 0; count = 0
 | Thread writes a pin in clock n | pad changes at the edge that ends clock n |
 | Register or data memory written in clock n | the next instruction of any thread sees it; a load right after a store gives the stored value |
 | Edge or closed gate seen in clock n | port output changes at the edge that ends clock n |
+| `CFG` word written in clock n | used from clock n + 1 on; a reset it causes on the port acts in clock n |
 | `PUT` in clock n, idle port that loads at once | first bit at the edge that ends clock n + 1; with the timer source, bit i follows iP clocks later |
 | `SCHED` in clock n for time t | pad changes at the edge that ends the first clock m after n with `signed16(m - t) >= 0` |
 | Start edge seen in clock n, period P | samples in clocks n + 1 + floor((P - 1) / 2) + iP |
