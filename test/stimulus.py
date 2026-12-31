@@ -95,6 +95,7 @@ class Case:
     inputs: list
     serial: bool = False
     restart: bool = False
+    restart_at: int = 253
 
 
 def core(seed, load=False, restart=False):
@@ -244,6 +245,377 @@ def ports(seed):
                 [(rng.randrange(128) & ~1 | ((n//3) & 1), rng.randrange(256)) for n in range(1500)])
 
 
+# Every seed permutes the required operand classes. Each short block has a
+# bounded exit and writes its result to a separate address before reusing rd.
+BOUNDARY = (0, 1, 0x7fff, 0x8000, 0xffff)
+DELTAS = (0, 1, 0x7fff, 0x8000, 0xffff)
+MODES = ("reg", "imm")
+
+
+def log_word(base, source, addr):
+    return 0x40000000 | base << 22 | source << 19 | addr
+
+
+def random_pads(rng, clocks):
+    return [(rng.randrange(128 if n < 4 else 256), rng.randrange(256)) for n in range(clocks)]
+
+
+def required_boundaries():
+    bins = set("""
+    alu.carry alu.borrow shift.0 shift.15 shift.upper LD.wrap ST.wrap
+    branch.forward branch.backward jump.alias jump.indirect_high link.wrap pc.linear
+    time.wrap time.wait_equal time.wait_before time.action time.cancel
+    cancel.reset cancel.not_ready cancel.distinct
+    od.preserve od.ignore od.clear od.set od.zero od.full
+    filter.resize filter.mask_preserve filter.noise filter.independent
+    """.split())
+    for fn in ALU:
+        bins.update(f"{fn}.{mode}" for mode in MODES)
+    for arg in CFG[:4]:
+        bins.update(f"{arg}.{mode}" for mode in MODES)
+    bins.update(f"reserved.{op}" for op in (2, 5, 6, 7, 10, *range(11, 16)))
+    for cond in COND[:6]:
+        for mode in MODES:
+            bins.update(f"{cond}.{mode}.{outcome}" for outcome in ("yes", "no"))
+        bins.update(f"{cond}.{kind}" for kind in
+                    ("sign", "equal", "adjacent", "upper_only", "imm8_high"))
+    for field in ("rd", "ra", "rb"):
+        bins.update(f"{field}.{r}" for r in range(8))
+    for value in BOUNDARY:
+        bins.add(f"operand.{value}")
+    for delta in DELTAS:
+        for level in range(2):
+            bins.add(f"time.bpin.{delta}.{level}")
+    for t in range(4):
+        bins.add(f"page.{t}")
+        for level in range(2):
+            for outcome in ("yes", "no"):
+                bins.add(f"cancel.{t}.{level}.{outcome}")
+    for pin in range(32):
+        bins.update((f"bpin.{pin}.0", f"bpin.{pin}.1", f"wait.pin.{pin}"))
+        bins.update(f"cancel.source.{pin}.{level}" for level in range(2))
+        for act in range(3, 8):
+            bins.add(f"write.{act}.{pin}")
+    for bank in range(2):
+        for length in range(4):
+            bins.add(f"filter.{bank}.{length}.accept")
+            if length:
+                bins.add(f"filter.{bank}.{length}.reject")
+    return bins
+
+
+BOUNDARIES = required_boundaries()
+
+def mixed(seed):
+    rng = Random(seed ^ 0x1024)
+    program = IDLE.copy()
+    blocks = []
+    for cond in range(6):
+        for imm, pairs in enumerate((
+            [(0, 0x8000), (0x8000, 0x8000), (0x8000, 0x7fff),
+             (0x7fff, 0x8000), (0x8001, 1), (0xffff, 0xfffe), (1, 0)],
+            [(0xff, 0xff), (0x7f, 0x80), (0xffff, 0xff),
+             (0x8000, 1), (0x100, 0xff), (0x80, 0x80), (0, 0)],
+        )):
+            for x, y in pairs:
+                blocks.append(("branch", cond, imm, x, y))
+    for fn in range(11):
+        for imm in (0, 1):
+            for x, y in [(0x8001, 0xffff), (0x7ffe, 0x8000),
+                         (rng.choice(BOUNDARY), rng.choice((1, 8, 16, 31)))]:
+                blocks.append(("alu", fn, imm, x, y))
+            if fn == 3:
+                blocks.append(("alu", fn, imm, 0x8000, 1))
+    rng.shuffle(blocks)
+    streams = []
+    for t in range(4):
+        zero = (seed+t) % 8
+        regs = [r for r in range(8) if r != zero]
+        streams.append(([mov(r, 0 if r == zero else rng.choice(BOUNDARY)) for r in range(8)],
+                        zero, regs))
+    # Balance static words, not just block count, across the four entry pages.
+    def emit(kind, fn, imm, x, y):
+        t = min(range(4), key=lambda i: len(streams[i][0]))
+        code, zero, regs = streams[t]
+        ra, rb, rd = rng.sample(regs, 3)
+        slot = t*256 + len(code)
+        code.extend([mov(ra, x), mov(rb, y if not imm else y ^ 0xffff)])
+        b = rb << 19 | imm << 18
+        if kind == "branch":
+            # Both paths rejoin at ST, with opposite values even for a
+            # comparison whose arithmetic result is zero.
+            canary = rng.randrange(65536)
+            b |= (y if imm else rng.randrange(256)) << 10
+            code.extend([mov(rd, canary),
+                         0x70000000 | fn << 25 | ra << 22 | b | (slot+5),
+                         mov(rd, canary ^ 0xffff)])
+        else:
+            rd = rng.choice((rd, ra, rb))
+            b |= y if imm else rng.randrange(65536)
+            code.append(fn//4 << 28 | rd << 25 | ra << 22 | b | fn%4 << 16)
+        code.append(log_word(zero, rd, slot))
+
+    for block in blocks:
+        emit(*block)
+    for t, (code, zero, regs) in enumerate(streams):
+        # Offsets and discarded fields are independent of the register data.
+        for k, offset in enumerate((0, 1, 511, 512, 1023)):
+            ra, rb, rd = rng.sample(regs, 3)
+            address = 232 + t*256 + k
+            extra = rng.randrange(512) << 10
+            code.extend([mov(ra, (address-offset) & 0xffff), mov(rb, rng.choice(BOUNDARY)),
+                         log_word(ra, rb, offset) | extra | rd << 25,
+                         0x30000000 | rd << 25 | ra << 22 | rng.randrange(4096) << 10 | offset,
+                         log_word(zero, rd, address+8)])
+        while len(code) < 250:
+            rd, ra, rb = rng.choices(regs, k=3)
+            fn = rng.randrange(11)
+            operand = rng.choice((rb << 19 | rng.randrange(65536),
+                                  0x40000 | rng.choice((*BOUNDARY, rng.randrange(65536)))))
+            code.extend([fn//4 << 28 | rd << 25 | ra << 22 | operand | fn%4 << 16,
+                         out(rd, rng.randrange(3), rng.randrange(256))])
+        assert len(code) < 256
+        program[256*t:256*t+len(code)] = code
+    return Case("mixed", program, [rng.randrange(65536) for _ in program], random_pads(rng, 1024))
+
+
+def interleaved(seed):
+    """Vary the ordering of shared configuration, per-thread conditions and I/O."""
+    rng = Random(seed ^ 0xcafe)
+    program = IDLE.copy()
+    settings = list(range(64))
+    rng.shuffle(settings)
+    for t in range(4):
+        base = t*256
+        code = [mov(r, rng.choice(BOUNDARY) if r else 0) for r in range(8)]
+        for j in range(16):
+            arg, word = rng.randrange(3), rng.getrandbits(16)
+            setting = settings.pop() | rng.randint(1, 1023) << 6
+            fn = rng.randrange(11)
+            operand = rng.choice((4 << 19, 0x40000 | rng.choice(BOUNDARY)))
+            code += [mov(4, word), cfg(arg, word) if j & 1 else 0xa0200000 | arg << 22,
+                     mov(4, setting), cfg(3, setting) if j & 1 else 0xa0e00000,
+                     mov(1, rng.randint(1, 3))]
+            loop = base+len(code)
+            # R1 is private to the loop. The data path can change on every
+            # iteration without changing the bound or blocking another thread.
+            code += [0x54000000 | rng.randrange(6),
+                     fn//4 << 28 | 3 << 25 | 2 << 22 | operand | fn%4 << 16,
+                     0x02450001, 0x72440000 | loop]
+            target = base+len(code)+2
+            code += [wait(rng.randrange(8), rng.randrange(32), rng.choice((25, 26)))
+                     | 3 << 22 | 1024 | target, mov(4, 0),
+                     log_word(0, 4, base+j), log_word(0, 3, base+16+j),
+                     0x3a000000 | (base+16+j), out(5, rng.randrange(3), rng.randrange(256))]
+        assert len(code) < 256
+        program[base:base+len(code)] = code
+    return Case("interleaved", program, [0]*1024, random_pads(rng, 1540),
+                restart=True, restart_at=rng.randint(120, 940))
+
+
+def flow(seed):
+    # Run through every page boundary in both sequential and linked paths.
+    # Each local loop has a small nonzero counter and a backwards branch.
+    rng = Random(seed ^ 0xbad)
+    program = IDLE.copy()
+    for t in range(4):
+        base = 256*t
+        r, a, link = rng.sample(range(8), 3)
+        code = [mov(r, rng.randint(2, 6)), mov(a, 1), out(r),
+                0x00010000 | r << 25 | r << 22 | a << 19,
+                0x72040000 | r << 22 | (base+2),
+                mov(link, 0xfc00 | base+250),
+                0x80020000 | link << 25 | link << 22 | rng.randrange(1024)]
+        program[base:base+len(code)] = code
+        program[base+250:base+256] = [
+            out(link), 0x80060000 | a << 25 | base+253, mov(a, 0),
+            out(a), 0x50000002 | r << 25, out(r)]
+    return Case("flow", program, [0]*1024, random_pads(rng, 650))
+
+
+def straight(seed):
+    rng = Random(seed ^ 0x400)
+    program = []
+    for t in range(4):
+        code = [mov(r, rng.randrange(65536)) for r in range(8)]
+        unused = [(2, 0x30000, 0x30000), (5, 6, 7), (5, 7, 7),
+                  (6, 3, 3), (7, 7 << 25, 7 << 25), (10, 15 << 22, 15 << 22 | 3 << 16)]
+        unused += [(op, 0, 0) for op in range(11, 16)]
+        while len(code) < 256:
+            rng.shuffle(unused)
+            for op, value, mask in unused:
+                r = rng.randrange(8)
+                code += [op << 28 | rng.getrandbits(28) & ~mask | value,
+                         0x00040000 | r << 25 | r << 22 | rng.randrange(65536),
+                         out(r, rng.randrange(2))]
+        program.extend(code[:256])
+    return Case("straight", program, [0]*1024, random_pads(rng, 1300))
+
+
+def deadlines(seed):
+    rng = Random(seed ^ 0x7000)
+    program = IDLE.copy()
+    for t in range(4):
+        base = t*256
+        code = [mov(0, 0), mov(1, 0), mov(6, 0x8000)]
+        pairs = [(d, level) for d in DELTAS for level in range(2)]
+        rng.shuffle(pairs)
+        for delta, level in pairs:
+            # At BPIN, now is the IN value plus eight, including across zero.
+            # R6 (encoded in the index field) and RA are unrelated to R7.
+            code.extend([0x54000002, 0x0e840000 | ((8-delta) & 0xffff),
+                         0x7c300000 | rng.randrange(7) << 22 | level << 16 | (base+len(code)+4),
+                         0x12440001, out(1),
+                         wait(1, pin=24) | 1 << 22, out(1)])
+        code.extend([0x54000002, 0x0e84000c, wait(3, 8+t, 24), 0x54000002, out(2),
+                     wait(4, 8+t), 0x80040000 | (base+3)])
+        program[base:base+len(code)] = code
+    return Case("time", program, [0]*1024, random_pads(rng, 65680))
+
+
+def links(seed):
+    rng = Random(seed ^ 42)
+    program = IDLE.copy()
+    # The link of the instruction at 1023 must be zero, not 1024.
+    for t in range(4):
+        program[t*256:t*256+2] = [mov(5, 0xffff), 0x800403ff]
+    program[1023] = 0x8a060080
+    program[128:131] = [out(5), mov(0, 0), log_word(0, 5, 42)]
+    return Case("links", program, [0]*1024, random_pads(rng, 32))
+
+
+def controls(seed):
+    rng = Random(seed ^ 0xca11)
+    program = IDLE.copy()
+    for t in range(4):
+        base, pin = 256*t, 8+t
+        # Default cancellation (ui0 LOW) must win before any CFG, including
+        # on re-entry after reset with the opposite previous condition.
+        code = [wait(3, pin) | 1024 | base+2, wait(3, 16+t), mov(0, 0xffff),
+                out(0, 0, 1 << t), mov(7, 0)]
+        for j in range(8):
+            index = (t+j) % 4
+            level = (j//2+t//2) & 1
+            value = index | level << 5
+            reg = rng.randrange(1, 7)
+            code += [mov(reg, value), cfg(3, value) if j & 1 else 0xa0c00000 | reg << 19]
+            # Each outcome takes two slots: the CFG writes stay aligned.
+            code.extend([wait(3, pin) | 1024 | base+len(code)+2,
+                         0x80040000 | (base+len(code)+3),
+                         wait(4, pin), wait(5, pin)])
+        code.extend([cfg(3, 25), wait(4, pin)])
+        code.extend(mov(r, rng.choice(BOUNDARY)) for r in range(1, 7))
+        while len(code) < 66:
+            code.append(out(0, 0, 1 << t))
+        # Cover every BPIN level, including the port flags and TIME.
+        for index in range(32):
+            level = (index+t) & 1
+            code.extend([0x7c000000 | rng.randrange(8) << 22 | index << 17 | level << 16
+                         | (base+len(code)+2), wait(3, pin), wait(4, pin)])
+        for act in range(1, 8):
+            indices = list(range(t, 32, 4))
+            rng.shuffle(indices)
+            for index in indices:
+                code.append(wait(act, index) | rng.randrange(1, 7) << 22 | rng.randrange(1024))
+        code += [out(r) for r in range(1, 7)]
+        assert len(code) < 256
+        program[base:base+len(code)] = code
+    pads = random_pads(rng, 1024)
+    # Hold unlike levels on four cancel sources while all threads configure.
+    pads[:260] = [(0x0a, uio) for _, uio in pads[:260]]
+    return Case("controls", program, [0]*1024, pads, restart=True)
+
+
+def pin_conditions(seed):
+    rng = Random(seed ^ 0x51de)
+    program = IDLE.copy()
+    pins = 0x07ffa45a  # TXE, ONE, TIME, UO high, UIO0 low
+    for t in range(4):
+        base = 256*t
+        code = [mov(7, 0), mov(6, 0x8000), mov(0, 255), out(0, 0), cfg(3, 56),
+                wait(3, 8+t, 25, 0) | 1024 | (base+7), wait(3, 16+t),
+                mov(7, 0x8000), wait(1, 24, 26), mov(7, 0), log_word(7, 0, base+32)]
+        indices = list(range(32))
+        rng.shuffle(indices)
+        for i in indices:
+            code += [wait(1, 24, i, pins >> i & 1), log_word(7, 0, base+i)]
+        # A spurious write or release must be visible even if the pin was
+        # previously floating. Keep both output banks high for these checks.
+        for i in indices:
+            if not 8 <= i < 16:
+                code.append(wait(5, i))
+            if not 8 <= i < 24:
+                code.append(wait(3, i))
+        program[base:base+len(code)] = code
+    return Case("conditions", program, [0]*1024, [(0x5a, 0xa4)]*480)
+
+
+def masks(seed):
+    rng = Random(seed ^ 0x0d)
+    code = [mov(0, 255), mov(1, 0), out(0, 0)]
+    for k, mask in enumerate([255, 0, 1, 128, 0x55, 0xaa] + [rng.randrange(256) for _ in range(19)]):
+        value = [0x55, 0xaa, 0xfe, 0x7f, 0x33, 0xcc][k%6]
+        b = mask << 8 | value
+        code += [mov(2, b), cfg(2, b) if k % 2 == 0 else 0xa0900000,
+                 out(0, 0), out(1, 0, mask), out(0, 0, ~mask & 255),
+                 out(1, 1, mask), out(0, 1, ~mask & 255), out(0, 2, mask)]
+    program = IDLE.copy()
+    program[:len(code)] = code
+    return Case("masks", program, [0]*1024, random_pads(rng, 850), restart=True)
+
+
+def filters(seed):
+    rng = Random(seed ^ 0xf17)
+    program = IDLE.copy()
+    pads = [(0, 0)] * 1000
+    streams = [[mov(7, 0), 0x50000000, log_word(7, 0, 800+t)] for t in range(4)]
+    pads[5:7] = [(255, 255)]*2
+    # Four interleaved INs sample all 16 pins on each clock of a 28-clock
+    # burst. Spill all seven snapshots per thread without overwriting them.
+    for block in range(14):
+        masks = rng.sample(range(1, 255), 2)
+        start = 3 + 4*len(streams[0])
+        for t, code in enumerate(streams):
+            bank = t % 2
+            length = (block + bank) % 4
+            mask = masks[bank]
+            select = mask if t < 2 else 255 ^ mask
+            f = length if t < 2 else 3-length
+            word = (select << 8) | rng.randrange(64) << 2 | f
+            code.append(mov(0, word))
+            code.append(cfg(bank, word) if block % 2 else 0xa0000000 | bank << 22)
+            code.extend(0x50000000 | r << 25 | rng.randrange(1 << 22) << 3 for r in range(7))
+            code.extend(log_word(7, r, 32*block+8*t+r) for r in range(7))
+        # Repeated interrupted runs, exactly f and f+1, both polarities.
+        for j in range(28):
+            on = j in (0, 2, 4, 5, 7, 8, 9, 11, 12, 13, 14, 19, 21, 22, 25)
+            pads[start+7+j] = (255 if on else 0, 255 if on ^ bool(block & 4) else 0)
+    for t, code in enumerate(streams):
+        program[t*256:t*256+len(code)] = code
+    return Case("filters", program, [0]*1024, pads, restart=True)
+
+
+def resize_filter(seed):
+    rng = Random(seed ^ 0xf)
+    program = IDLE.copy()
+    pads = [(0, 0)] * 160
+    for t in range(4):
+        # Two samples have accrued when the shorter length takes effect.
+        # Another thread observes the new level on the very next clock.
+        code = [mov(7, 0)]
+        for j in range(4):
+            bank = j % 2
+            first = 3+4*len(code)
+            if t == 0:
+                code += [cfg(bank, 0xff03), cfg(bank, 0xff01)]
+                pads[first+2:first+6] = [(255, 255)]*4
+            else:
+                code += [mov(0, rng.randrange(65536)), 0x50000000]
+            code += [log_word(7, 0, j*4+t) if t else mov(0, 0), mov(1, 0)]
+        program[t*256:t*256+len(code)] = code
+    return Case("resize", program, [0]*1024, pads)
+
+
 class Observed(Model):
     """Count instructions actually issued and events at their sampling clocks."""
 
@@ -254,14 +626,144 @@ class Observed(Model):
         self.wrapped = set()
         super().__init__(program, data)
 
+    def reset(self):
+        self._last_reject = [None]*16
+        self._cancel_written = [False]*4
+        self._linear = [0]*4
+        self.command = self.store = None
+        super().reset()
+
+    def _config(self, t, arg, value):
+        h = self.hits
+        if arg == 3:
+            self._cancel_written[t] = True
+        elif arg == 2:
+            mask, bits = (value >> 8) & 255, value & 255
+            if not mask:
+                h["od.zero"] += 1
+            if mask == 255:
+                h["od.full"] += 1
+            for name, active in (("preserve", self.od & ~bits & ~mask),
+                                 ("ignore", ~self.od & bits & ~mask),
+                                 ("clear", self.od & mask & ~bits),
+                                 ("set", ~self.od & bits & mask)):
+                if active:
+                    h["od."+name] += 1
+        elif arg in (0, 1):
+            for k in range(8):
+                i = 8*arg+k
+                if self.filters[i] == value & 3:
+                    continue
+                if not value & (256 << k):
+                    h["filter.mask_preserve"] += 1
+                elif self.counts[i]:
+                    h["filter.resize"] += 1
+        super()._config(t, arg, value)
+
     def _filter(self):
         for k, count in enumerate(self.counts):
-            if count:
-                if not (self.sync ^ self.level) >> k & 1:
-                    self.hits["filtered_reject"] += 1
-                elif count >= self.filters[k]:
-                    self.hits["filtered_pass"] += 1
+            f = self.filters[k]
+            if (self.sync ^ self.level) >> k & 1:
+                if count >= f:
+                    self.hits[f"filter.{k//8}.{f}.accept"] += 1
+                    self._last_reject[k] = None
+                    if count:
+                        self.hits["filtered_pass"] += 1
+            elif count:
+                self.hits["filtered_reject"] += 1
+                if count == f:
+                    self.hits[f"filter.{k//8}.{f}.reject"] += 1
+                last = self._last_reject[k]
+                if last is not None and (self.now-last) & 65535 <= f+1:
+                    self.hits["filter.noise"] += 1
+                self._last_reject[k] = self.now
         super()._filter()
+
+    def _operands(self, t, w, op, rd, name):
+        h, r = self.hits, self.regs[t]
+        ra, rb = w >> 22 & 7, w >> 19 & 7
+        imm = bool(w & 0x40000)
+        mode = MODES[imm]
+        a, b = r[ra], r[rb]
+        if op <= 2 and name != "reserved":
+            if imm:
+                b = w & 65535
+            else:
+                h[f"rb.{rb}"] += 1
+            h[f"rd.{rd}"] += 1
+            h[f"ra.{ra}"] += 1
+            h[f"{name}.{mode}"] += 1
+            if b in BOUNDARY:
+                h[f"operand.{b}"] += 1
+            if name == "ADD" and a <= 65535 and a + b > 65535:
+                h["alu.carry"] += 1
+            if name == "SUB" and a < b:
+                h["alu.borrow"] += 1
+            if name in ("SHL", "SHR"):
+                h[f"shift.{b & 15}"] += 1
+                if b > 15:
+                    h["shift.upper"] += 1
+        elif op in (3, 4):
+            if (a & 1023) + (w & 1023) > 1023:
+                h[f"{name}.wrap"] += 1
+        elif name == "PINS" and self.filters[:8] != self.filters[8:]:
+            h["filter.independent"] += 1
+        elif op == 7 and rd < 6:
+            if imm:
+                b = w >> 10 & 255
+                if b >= 128:
+                    h[f"{name}.imm8_high"] += 1
+            if (a ^ b) & 0x8000:
+                h[f"{name}.sign"] += 1
+            if a == b:
+                h[f"{name}.equal"] += 1
+            if abs(a-b) == 1:
+                h[f"{name}.adjacent"] += 1
+            if a != b and not (a ^ b) & 255:
+                h[f"{name}.upper_only"] += 1
+        elif op == 8:
+            if not imm and a > 1023:
+                h["jump.indirect_high"] += 1
+            if not imm and rd == ra and w & 0x20000:
+                h["jump.alias"] += 1
+            if self.pc[t] == 1023 and w & 0x20000:
+                h["link.wrap"] += 1
+        elif op == 9 or op == 7 and rd == 6:
+            pin, level = w >> 17 & 31, w >> 16 & 1
+            delta = (self.now-r[7]) & 65535
+            if op == 7:
+                h[f"bpin.{pin}.{level}"] += 1
+                if pin == 24 and delta in DELTAS:
+                    h[f"time.bpin.{delta}.{level}"] += 1
+            else:
+                if w & 1024:
+                    active = name == "cancel"
+                    setting = self.cancel[t]
+                    h[f"cancel.source.{setting & 31}.{setting >> 5}"] += 1
+                    h[f"cancel.{t}.{setting >> 5}.{'yes' if active else 'no'}"] += 1
+                    if not self._cancel_written[t] and self.hits["reset_running"]:
+                        h["cancel.reset"] += 1
+                    if len(set(self.cancel)) == 4:
+                        h["cancel.distinct"] += 1
+                    if setting & 31 == 24:
+                        h["time.cancel"] += 1
+                    if active and self._pin(t, pin) != level:
+                        h["cancel.not_ready"] += 1
+                    if active:
+                        return
+                if pin == 24:
+                    if not delta:
+                        h["time.wait_equal"] += 1
+                    if delta & 32768:
+                        h["time.wait_before"] += 1
+                if self._pin(t, pin) == level:
+                    h[f"wait.pin.{pin}"] += 1
+                    target = w >> 11 & 31
+                    if rd >= 3:
+                        h[f"write.{rd}.{target}"] += 1
+                    elif rd and target == 24:
+                        h["time.action"] += 1
+
 
     def _drive(self, i, v, owner=None):
         if 8 <= i < 24 and self.owners[i] is not owner:
@@ -306,16 +808,39 @@ class Observed(Model):
         elif op == 10:
             if sub == 0:
                 name = CFG[arg] if arg < 9 else "reserved"
+                if arg < 9:
+                    self.hits[f"{name}.{MODES[bool(w & 0x40000)]}"] += 1
             else:
                 name = ("", "PUT", "SCHED", "CLR" if arg & 1 else "GET")[sub]
             if p.abt and name in ("PUT", "SCHED"):
                 self.hits["abort_" + name.lower()] += 1
             self.command = (self.now, p, name, arg, p.rxf)
+        self._operands(t, w, op, rd, name)
         cmd = super()._execute(t, w)
-        if op == 9 and self.pc[t] == pc:
+        self.hits["issued"] += 1
+        if name == "reserved":
+            self.hits[f"reserved.{op}"] += 1
+        self._linear[t] = self._linear[t]+1 if self.pc[t] == (pc+1) & 1023 else 0
+        if self._linear[t] == 257:
+            self.hits["pc.linear"] += 1
+        if self.now == 65535:
+            self.hits["time.wrap"] += 1
+        if pc & 255 == 255 and op not in (7, 8) and self.pc[t] == (pc+1) & 1023:
+            self.hits[f"page.{pc >> 8}"] += 1
+        if op == 9 and name != "cancel" and self.pc[t] == pc:
             name = "wait_retry"
-        if op == 7:
-            self.hits["taken" if self.pc[t] == w & 1023 else "fallthrough"] += 1
+        if name not in ("wait_retry", "reserved") and not (
+                name in ("PUT", "GET", "JMP") and self.pc[t] == pc):
+            self.hits["retired"] += 1
+            self.hits[f"retired.{t}"] += 1
+        if op == 7 and rd < 7 and w & 1023 != (pc+1) & 1023:
+            taken = self.pc[t] == w & 1023
+            self.hits["taken" if taken else "fallthrough"] += 1
+            if taken:
+                self.hits["branch.forward" if self.pc[t] > pc else "branch.backward"] += 1
+            if rd < 6:
+                mode = MODES[bool(w & 0x40000)]
+                self.hits[f"{name}.{mode}.{'yes' if taken else 'no'}"] += 1
         self.hits[name] += 1
         return cmd
 

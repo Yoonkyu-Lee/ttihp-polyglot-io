@@ -5,8 +5,11 @@ import shutil
 import unittest
 
 import firmware
-from lockstep import Mismatch, Trace, cases, check_words, compile_rtl, project, reference, scratch
-from stimulus import CORE, PORT, IDLE, core, directed
+import mutations
+from lockstep import (Mismatch, Trace, cases, check_words, compile_rtl, project, reference,
+                      retired_by_thread, scratch)
+from stimulus import (BOUNDARIES, COND, CORE, IDLE, PORT, controls, core, directed, filters,
+                      interleaved, mixed, pin_conditions, resize_filter, straight, wait)
 
 
 class StimulusTest(unittest.TestCase):
@@ -29,7 +32,7 @@ class StimulusTest(unittest.TestCase):
         for _, case in cases([1]):
             trace = reference(case)
             counts.update(trace.model.hits)
-        self.assertEqual((CORE | PORT) - counts.keys(), set())
+        self.assertEqual({k for k in CORE | PORT | BOUNDARIES if not counts[k]}, set())
         self.assertEqual(counts["loader_wrap"], 1)
         self.assertEqual(counts["closed_reset"], 1)
         self.assertEqual(counts["close_put_full"], 1)
@@ -37,6 +40,84 @@ class StimulusTest(unittest.TestCase):
         case = next(c for c in directed() if c.name == "close_put_full")
         case.inputs = [(2, 0)]*len(case.inputs)
         self.assertFalse(reference(case).model.hits["close_put_full"])
+
+    def test_mixed_program_is_seeded_and_all_threads_make_progress(self):
+        self.assertEqual(mixed(41), mixed(41))
+        self.assertNotEqual(mixed(41).program, mixed(42).program)
+        for seed in (1, 41, 631, 1017):
+            m = reference(mixed(seed)).model
+            self.assertGreaterEqual(min(retired_by_thread(m.hits)), 200)
+            self.assertEqual(m.hits["issued"], m.hits["retired"])
+            self.assertEqual(sum(retired_by_thread(m.hits)), m.hits["retired"])
+            for cond in COND[:6]:
+                for kind in ("sign", "equal", "adjacent", "upper_only", "imm8_high",
+                             "reg.yes", "reg.no", "imm.yes", "imm.no"):
+                    self.assertGreater(m.hits[f"{cond}.{kind}"], 0, (seed, cond, kind))
+
+    def test_idle_retry_and_unreachable_instructions_do_not_count(self):
+        program = IDLE.copy()
+        program[0:3] = [wait(0, index=2), 0xf0000000, 0x70040005]
+        trace = Trace(program, [0]*1024, observe=True)
+        for _ in range(12):
+            trace.step(0, 0)
+        hits = trace.model.hits
+        self.assertEqual((hits["wait_retry"], hits["retired"], hits["BEQ.imm.yes"]), (3, 0, 0))
+        for _ in range(8):
+            trace.step(4, 0)
+        self.assertEqual((hits["issued"], hits["reserved"], hits["retired"]), (5, 1, 1))
+        self.assertEqual(retired_by_thread(hits), [1, 0, 0, 0])
+
+    def test_interleaved_visits_all_cancel_settings_after_restart(self):
+        case = interleaved(77)
+        m = reference(case).model
+        self.assertEqual(m.pc, [248, 504, 760, 1016])
+        self.assertGreaterEqual(min(m.hits[f"restarted.{t}"] for t in range(4)), 232)
+        case.restart = False
+        hits = reference(case).model.hits
+        for i in range(32):
+            for level in range(2):
+                self.assertEqual(hits[f"cancel.source.{i}.{level}"], 1)
+
+    def test_boundaries_are_sampled_during_execution(self):
+        case = straight(17)
+        self.assertEqual(reference(case).model.hits["pc.linear"], 4)
+        case.inputs = case.inputs[:1024]
+        self.assertFalse(reference(case).model.hits["pc.linear"])
+        case = controls(17)
+        self.assertTrue(reference(case).model.hits["cancel.reset"])
+        case.restart = False
+        self.assertFalse(reference(case).model.hits["cancel.reset"])
+        m = reference(pin_conditions(17)).model
+        for t in range(4):
+            self.assertEqual(m.data[256*t+32], 0x1fe)  # TIME low with R7 in the future
+        self.assertEqual(m.hits["cancel.not_ready"], 4)
+        self.assertEqual((m.uio_oe, m.uo), (255, 255))
+
+    def test_filter_history_requires_real_input_changes(self):
+        case = filters(37)
+        hits = reference(case).model.hits
+        for bank in range(2):
+            for length in (1, 2, 3):
+                for result in ("reject", "accept"):
+                    self.assertTrue(hits[f"filter.{bank}.{length}.{result}"])
+        self.assertTrue(hits["filter.noise"])
+        self.assertTrue(hits["filter.independent"])
+        case.inputs = [(0, 0)]*len(case.inputs)
+        self.assertFalse(reference(case).model.hits["filter.noise"])
+        self.assertTrue(reference(resize_filter(37)).model.hits["filter.resize"])
+
+    def test_missing_mutation_families_and_ambiguous_edits_are_errors(self):
+        faults = mutations.core_faults() + mutations.boundary_faults()
+        mutations.validate(faults, True)
+        with self.assertRaisesRegex(ValueError, "time"):
+            mutations.validate([f for f in faults if not f.name.startswith("time.")], True)
+        with self.assertRaisesRegex(ValueError, "duplicate"):
+            mutations.validate(faults + faults[:1], True)
+        with scratch() as directory:
+            f = faults[0]
+            (directory / f.file).write_text(f.before*2)
+            with self.assertRaisesRegex(ValueError, "exactly one"):
+                f.edit(directory)
 
     def test_core_only_random_seed_and_coverage(self):
         case = core(41)

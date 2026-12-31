@@ -16,7 +16,9 @@ import sys
 from tempfile import TemporaryDirectory
 
 from model import Model
-from stimulus import CORE, PORT, Observed, ResetSync, core, directed, ports, reset, serial
+from stimulus import (BOUNDARIES, CORE, PORT, Observed, ResetSync, controls, core, deadlines,
+                      directed, filters, flow, interleaved, links, masks, mixed, pin_conditions, ports,
+                      reset, resize_filter, serial, straight)
 
 TEST = Path(__file__).resolve().parent
 ROOT = TEST.parent
@@ -171,7 +173,7 @@ class Trace:
 def reference(case):
     trace = Trace(case.program, case.data, case.serial, observe=True)
     if case.restart:
-        for ui, uio in case.inputs[:253]:
+        for ui, uio in case.inputs[:case.restart_at]:
             trace.step(ui, uio)
         running = trace.model.now > 0 and trace.model.uio_oe != 0
         for values in reset():
@@ -179,19 +181,28 @@ def reference(case):
         trace.step(0, 0, True)
         if running and trace.model.now == 0:
             trace.model.hits["reset_running"] += 1
+        before = retired_by_thread(trace.model.hits)
     for ui, uio in case.inputs:
         trace.step(ui, uio)
     if case.serial and trace.model.program != case.program:
         raise RuntimeError("reference loader did not reproduce the program")
+    if case.restart:
+        for t, prior in enumerate(before):
+            trace.model.hits[f"restarted.{t}"] = trace.model.hits[f"retired.{t}"] - prior
     return trace
 
 
 def cases(seeds, no_ports=False, include_serial=True):
     for seed in seeds:
         yield seed, core(seed)
+        yield seed, mixed(seed)
+        yield seed, interleaved(seed)
         if not no_ports:
             yield seed, ports(seed)
     yield seeds[0], core(seeds[0], restart=True)
+    for generate in (flow, straight, links, deadlines, controls, pin_conditions, masks,
+                     filters, resize_filter):
+        yield seeds[0], generate(seeds[0])
     for case in directed():
         if not no_ports or case.name in ("filter", "threshold", "actions"):
             yield seeds[0], case
@@ -199,9 +210,13 @@ def cases(seeds, no_ports=False, include_serial=True):
         yield seeds[0], core(seeds[0], load=True)
 
 
+def retired_by_thread(hits):
+    return [hits[f"retired.{t}"] for t in range(4)]
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--seed", type=int, action="append")
+    parser.add_argument("--seed", type=int, action="append", help="repeatable, default 1..64")
     parser.add_argument("--no-ports", action="store_true")
     parser.add_argument("--rev", help="compile a committed local RTL revision")
     parser.add_argument("--regs", default=REGS, help="flat register memory below the project instance")
@@ -211,19 +226,37 @@ def main(argv=None):
         print(*project()[1])
         return 0
     hits, total, count = Counter(), 0, 0
+    mixed_counts = []
+    restarted = []
     with scratch() as work:
         image = compile_rtl(work, snapshot(work, args.rev), args.regs)
-        for seed, case in cases(args.seed or [1, 41, 137, 631], args.no_ports):
+        for seed, case in cases(args.seed or range(1, 65), args.no_ports):
             trace = reference(case)
             label = f"seed={seed} case={case.name}"
             clocks = trace.compare(image, label, args.regs)
             hits.update(trace.model.hits)
             count += 1
             total += clocks
-            print(f"PASS {label} clocks={clocks}", flush=True)
-    required = CORE if args.no_ports else CORE | PORT
+            completed = retired_by_thread(trace.model.hits)
+            if case.name == "mixed":
+                # Each 250-word stream can skip at most one marker per branch.
+                if min(completed) < 200:
+                    raise RuntimeError(f"{label} insufficient progress: {completed}")
+                mixed_counts.extend(completed)
+            if case.name == "interleaved":
+                progress = [trace.model.hits[f"restarted.{t}"] for t in range(4)]
+                if min(progress) < 232:
+                    raise RuntimeError(f"{label} insufficient progress after reset: {progress}")
+                restarted.extend(progress)
+            print(f"PASS {label} clocks={clocks} retired={completed}", flush=True)
+    required = CORE | BOUNDARIES
+    if not args.no_ports:
+        required |= PORT
     missing = sorted(k for k in required if not hits[k])
     print("coverage", " ".join(f"{k}={hits[k]}" for k in sorted(required)))
+    print(f"issued={hits['issued']} retired={hits['retired']} per_thread={retired_by_thread(hits)} "
+          f"mixed_retired={sum(mixed_counts)} mixed_min_per_thread={min(mixed_counts, default=0)} "
+          f"restart_min_per_thread={min(restarted, default=0)}")
     print(f"cases={count} clocks={total} registers={args.regs or 'not probed'} zero={missing}")
     return int(bool(missing) or not count or not total)
 
