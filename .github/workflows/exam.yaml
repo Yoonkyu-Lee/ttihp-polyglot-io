@@ -1,0 +1,34 @@
+name: exam
+
+on:
+  push:
+    tags: [freeze]
+
+permissions: {}
+
+jobs:
+  open:
+    runs-on: ubuntu-26.04
+    # The key exists only in this environment, and every run waits for the owner's approval.
+    environment: exam
+    permissions:
+      contents: write # push the opened question to the exam-opened branch
+    steps:
+      - name: Checkout frozen commit
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Open the sealed question
+        env:
+          EXAM_KEY: ${{ secrets.EXAM_KEY }}
+        run: python3 exam/exam.py open
+
+      - name: Publish it
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git switch -c exam-opened
+          git add exam/opened.json
+          git commit -m "Open the sealed exam"
+          git push origin exam-opened

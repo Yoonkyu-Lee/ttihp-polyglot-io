@@ -1,0 +1,13 @@
+{
+  "limits": {
+    "clock_mhz": null,
+    "inputs": 8,
+    "outputs": 8,
+    "bidirectional": 8,
+    "min_response_ns": null,
+    "max_pin_toggle_mhz": null,
+    "program_words": null,
+    "data_bytes": null
+  },
+  "frozen": ["src", "info.yaml", "docs/isa.md", "fw/asm.py"]
+}

@@ -7,7 +7,8 @@ A reprogrammable protocol emulator on IHP 130nm (Tiny Tapeout, 8x4 tiles), for t
 ```text
 info.yaml       Tiny Tapeout project settings and pinout
 src/            RTL and hardening config
-test/           cocotb tests
+test/           cocotb tests and gate checks (gate.py)
+exam/           sealed exam: two protocols drawn before, and opened after, the design freeze
 docs/           datasheet source (info.md)
 .github/        CI: tests, GDS, precheck, gate-level test, docs
 .devcontainer/  local hardening environment from the template
