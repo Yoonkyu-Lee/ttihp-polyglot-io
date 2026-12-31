@@ -1,8 +1,14 @@
-; I2C controller. Thread 0 runs the transfers, thread 1 watches whether the bus is busy.
+; I2C controller. Thread 0 runs the transfers, thread 1 watches whether the bus is busy. With OWN, thread 2
+; is also a 16-byte target at that address, as in i2c_target.s: a controller that loses the address to
+; another one may be the target that one is calling (UM10204 3.1.8).
         .param ADDR, 0x50
         .param RATE, 400000
+        .param OWN, -1                  ; -1 for none
         .assert ADDR >= 0 and ADDR < 128, ADDR has 7 bits
         .assert RATE == 100000 or RATE == 400000, RATE is 100000 or 400000
+        .assert OWN == -1 or OWN >= 8 and OWN < 0x78, OWN is reserved
+        ; Thread 2 touches sda only after its own address, and then thread 0 has lost or was idle.
+        .assert OWN != ADDR, OWN and ADDR must differ
         .equ SDA, uio3
         .equ SCL, uio4
         .equ GO, uio6
@@ -190,3 +196,123 @@ check1: bpin SCL, 1, low1
         jmp watch
 check2: bpin SCL, 1, high
         jmp watch
+
+        .if OWN >= 0
+        .macro ownfall
+down{@}: wait SCL, 0
+        bpin SCL, 1, down{@}
+        .endm
+
+        .data 32
+MEM:    .space 16
+
+        ; r0 = 0, r1 received bits, r2 bits to send, r3 count, r4 r5 links, r6 position
+        .thread 2
+        cfg CANCEL, SCL
+        mov r0, 0
+        mov r6, 16
+clear:  sub r6, r6, 1
+        st r0, r6, MEM
+        bne r6, 0, clear
+
+own_quiet:
+        rise
+        wait SDA, 1, cancel own_quiet
+        bpin SDA, 0, own_quiet
+own_free:
+        wait SDA, 0, cancel own_quiet
+        bpin SDA, 1, own_free
+own_start:
+        wait SDA, 1, cancel own_address
+        bpin SDA, 0, own_start
+        jmp own_free
+
+own_address:
+        bpin SCL, 1, own_start
+        jal r5, own_receive
+        beq r1, OWN << 1, own_write
+        beq r1, OWN << 1 | 1, own_read
+        jmp own_quiet
+
+own_write:
+        out UIO, r0, SDAM
+        jal r4, own_acked
+        jal r5, own_receive
+        out UIO, r0, SDAM
+        and r6, r1, 15
+        jal r4, own_acked
+own_store:
+        jal r5, own_receive
+        out UIO, r0, SDAM
+        st r1, r6, MEM
+        add r6, r6, 1
+        and r6, r6, 15
+        jal r4, own_acked
+        jmp own_store
+
+        ; Intent: change sda at least 300 ns after scl started to fall, and within 900 ns.
+own_acked:
+        rise
+        ownfall
+        nop
+        nop
+        out REL, r0, SDAM
+        jmp r4
+
+own_read:
+        out UIO, r0, SDAM
+        ld r2, r6, MEM
+        shl r2, r2, 8
+        rise
+        ownfall
+        nop
+own_more:
+        mov r3, 8
+own_send:
+        wait ONE, 1, outl SDA r2
+        rise
+        ownfall
+        sub r3, r3, 1
+        bne r3, 0, own_send
+        out REL, r0, SDAM
+        add r6, r6, 1
+        and r6, r6, 15
+        ld r2, r6, MEM
+        shl r2, r2, 8
+        mov r3, 1
+        jal r5, own_bit
+        bnone r1, 1, own_more
+        jmp own_quiet
+
+        ; Shifts r3 bits into r1 and returns with scl low. Leaves for good on START or STOP.
+own_receive:
+        mov r1, 0
+        mov r3, 8
+own_bit:
+        rise
+own_look:
+        bpin SDA, 1, own_look1
+        bpin SDA, 1, own_look
+        shl r1, r1, 1
+        sub r3, r3, 1
+own_zero:
+        wait SDA, 1, cancel own_zeroend
+        bpin SDA, 0, own_zero
+        jmp own_free                    ; STOP
+own_zeroend:
+        bpin SCL, 1, own_zero
+        bne r3, 0, own_bit
+        jmp r5
+own_look1:
+        bpin SDA, 0, own_look
+        wait ONE, 1, inl r1 ONE
+        sub r3, r3, 1
+own_one:
+        wait SDA, 0, cancel own_oneend
+        bpin SDA, 1, own_one
+        jmp own_start                   ; START
+own_oneend:
+        bpin SCL, 1, own_one
+        bne r3, 0, own_bit
+        jmp r5
+        .endif
