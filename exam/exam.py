@@ -2,9 +2,11 @@
 
 rehearse  run the whole path with excluded protocols and a throwaway key
 seal      draw the real questions; every attempt is committed and pushed before anything is drawn
-check     verify the seal, the exam files and the GitHub protection; needs no key
+abandon   close an attempt that was interrupted, so that another one may start
+check     verify the seal, the exam files and the GitHub protection; needs no key. Code cannot vouch
+          for itself: before approving, run it from a worktree of the sealing commit with --rev freeze
 open      run by .github/workflows/exam.yaml after the user approves
-frozen    compare the frozen paths of a tag with HEAD
+frozen    compare the frozen paths of a tag with HEAD and verify the opened question
 """
 import argparse
 import base64
@@ -198,13 +200,25 @@ def check_traces(questions, since):
         for path in [root] if root.is_file() else (p for p in root.rglob("*") if p.is_file()):
             try:
                 if path.stat().st_mtime >= since:
-                    data = path.read_bytes()
+                    data = read_patiently(path)
                     found += any(phrase in data for phrase in phrases)
+            except FileNotFoundError:
+                pass
             except OSError:
                 unread += 1
-    if found:
-        raise ExamError(f"{found} files on this machine contain question text")
-    print("no question text on disk;", len(phrases), "phrases,", unread, "changed files unreadable")
+    if found or unread:
+        raise ExamError(f"question text in {found} files on this machine, {unread} changed files unreadable")
+    print("no question text on disk;", len(phrases), "phrases")
+
+
+def read_patiently(path, tries=5):
+    """Another program may hold a file for a moment."""
+    for _ in range(tries - 1):
+        try:
+            return path.read_bytes()
+        except PermissionError:
+            time.sleep(1)
+    return path.read_bytes()
 
 
 def is_excluded(candidate):
@@ -256,11 +270,15 @@ def draw(questions, setup, rehearsal=False):
     return {"driven": driven, "followed": secrets.choice(others)}, sizes
 
 
-def encrypt(pick):
+def pack(nonce, pick):
     text = json.dumps(pick, ensure_ascii=False).encode()
     if NONCE + len(text) > SIZE:
         raise ExamError("questions are too long to seal")
-    plain = secrets.token_bytes(NONCE) + text.ljust(SIZE - NONCE)
+    return nonce + text.ljust(SIZE - NONCE)
+
+
+def encrypt(pick):
+    plain = pack(secrets.token_bytes(NONCE), pick)
     key = secrets.token_bytes(SIZE)
     cipher = bytes(a ^ b for a, b in zip(plain, key))
     return base64.b64encode(key).decode(), {
@@ -308,6 +326,9 @@ def check_repository(repo):
     info = github(f"repos/{repo}")
     if (info["id"], info["owner"]["id"], info["private"]) != (setup["repository_id"], setup["owner_id"], False):
         raise ExamError("this is not the public repository named in setup.json")
+    for url in (run("git", "remote", "get-url", "origin"), run("git", "remote", "get-url", "--push", "origin")):
+        if not re.fullmatch(rf"(https://github\.com/|git@github\.com:){re.escape(repo)}(\.git)?/?", url, re.I):
+            raise ExamError("origin is another repository")
     env = github(f"repos/{repo}/environments/{ENVIRONMENT}")
     rules = [rule for rule in env.get("protection_rules", []) if rule.get("type") == "required_reviewers"]
     reviewers = [(r["type"], r["reviewer"]["id"]) for rule in rules for r in rule["reviewers"]]
@@ -330,19 +351,29 @@ def send_key(repo, key):
         raise ExamError("the secret is missing after it was sent")
 
 
-def blobs(rev="HEAD"):
+def blobs(rev):
     return {path: run("git", "rev-parse", f"{rev}:{path}") for path in TOOLS}
 
 
-def read_log():
-    """Entries of the seal log. Refuses a history in which an entry was changed or removed."""
+def read_log(rev="HEAD"):
+    """Entries of the seal log at rev. Refuses changed or removed entries and events out of order."""
     lines = []
-    for commit in run("git", "log", "--full-history", "--topo-order", "--reverse", "--format=%H", "--", LOG).split():
+    for commit in run("git", "log", "--full-history", "--topo-order", "--reverse", "--format=%H", rev, "--",
+                      LOG).split():
         now = run("git", "show", f"{commit}:{LOG}").splitlines()
         if now[:len(lines)] != lines:
             raise ExamError("an entry of the seal log was changed or removed")
         lines = now
-    return [json.loads(line) for line in lines]
+    log = [json.loads(line) for line in lines]
+    follows = {None: {"attempt"}, "failed": {"attempt"}, "attempt": {"sealed", "failed"},
+               "sealed": {"stored", "failed"}, "stored": set()}
+    last, number = None, 0
+    for entry in log:
+        number += entry["event"] == "attempt"
+        if entry["event"] not in follows[last] or entry["number"] != number:
+            raise ExamError("the seal log has events out of order")
+        last = entry["event"]
+    return log
 
 
 def record(event, **details):
@@ -360,6 +391,8 @@ def seal(repo, generate=ask_claude, trace=check_traces, check=check_repository, 
     log = read_log()
     if log and log[-1]["event"] == "stored":
         raise ExamError("already sealed")
+    if log and log[-1]["event"] != "failed":
+        raise ExamError("the last attempt was interrupted; close it with abandon")
     head = run("git", "rev-parse", "HEAD")
     if run("git", "ls-remote", "origin", "refs/heads/main").split()[:1] != [head]:
         raise ExamError("HEAD is not the pushed main")
@@ -368,12 +401,12 @@ def seal(repo, generate=ask_claude, trace=check_traces, check=check_repository, 
     number = 1 + sum(entry["event"] == "attempt" for entry in log)
     # Public before anything is drawn, so that a discarded draw cannot be hidden.
     record("attempt", number=number, commit=head, model=MODEL,
-           prompt_sha256=hashlib.sha256(prompt.encode()).hexdigest(), files=blobs())
+           prompt_sha256=hashlib.sha256(prompt.encode()).hexdigest(), files=blobs(head))
     try:
         since = time.time()
         questions = generate(prompt)
-        pick, sizes = draw(questions, setup)
         trace(questions, since)
+        pick, sizes = draw(questions, setup)
         key, sealed = encrypt(pick)
         record("sealed", number=number, usable_candidates=sizes, **sealed)
         send(repo, key)
@@ -387,34 +420,42 @@ def seal(repo, generate=ask_claude, trace=check_traces, check=check_repository, 
 def rehearse(generate=ask_claude, trace=check_traces):
     since = time.time()
     questions = generate(build_prompt(REHEARSAL, rehearsal=True))
-    pick, sizes = draw(questions, REHEARSAL, rehearsal=True)
     trace(questions, since)
+    pick, sizes = draw(questions, REHEARSAL, rehearsal=True)
     key, sealed = encrypt(pick)
     if decrypt(sealed, key)["questions"] != pick:
         raise ExamError("round trip failed")
     print("rehearsed", sizes, "sha256", sealed["sha256"])
 
 
-def check_seal():
-    """Return the seal log, its last attempt and the ciphertext, or refuse."""
+def abandon(reason):
     log = read_log()
-    if [entry["event"] for entry in log[-3:]] != ["attempt", "sealed", "stored"]:
+    if not log or log[-1]["event"] in ("failed", "stored"):
+        raise ExamError("no attempt is open")
+    record("failed", number=log[-1]["number"], reason=f"abandoned: {reason}")
+
+
+def check_seal(rev="HEAD"):
+    """Return the seal log at rev, its last attempt and the ciphertext, or refuse."""
+    log = read_log(rev)
+    if not log or log[-1]["event"] != "stored":
         raise ExamError("nothing is sealed")
     attempt, sealed, _ = log[-3:]
-    now = blobs()
+    now = blobs(rev)
     changed = [path for path in TOOLS if now[path] != attempt["files"][path]]
     if changed:
         raise ExamError("changed since the seal: " + ", ".join(changed))
-    run("git", "merge-base", "--is-ancestor", attempt["commit"], "HEAD")
+    run("git", "merge-base", "--is-ancestor", attempt["commit"], rev)
     return log, attempt, sealed
 
 
-def check(repo):
+def check(repo, rev="HEAD"):
     check_repository(repo)
-    log, attempt, sealed = check_seal()
-    for path in json.loads(run("git", "show", "HEAD:exam/setup.json"))["frozen"]:
-        run("git", "cat-file", "-e", f"HEAD:{path}")
-    print("seal intact, attempt", attempt["number"], "sha256", sealed["sha256"], "at", run("git", "rev-parse", "HEAD"))
+    _, attempt, sealed = check_seal(rev)
+    for path in json.loads(run("git", "show", f"{rev}:exam/setup.json"))["frozen"]:
+        run("git", "cat-file", "-e", f"{rev}:{path}")
+    print("seal intact, attempt", attempt["number"], "sha256", sealed["sha256"],
+          "at", run("git", "rev-parse", f"{rev}^{{commit}}"))
 
 
 def open_sealed(target=None):
@@ -434,7 +475,7 @@ def open_sealed(target=None):
     print("opened, hash matches", sealed["sha256"], "at", opened["frozen_at"])
 
 
-def frozen(tag):
+def frozen(tag, before_opening=False):
     # The list comes from the tag, so that it cannot shrink after the freeze.
     paths = [*json.loads(run("git", "show", f"{tag}:exam/setup.json"))["frozen"], *TOOLS, LOG]
     for path in paths:
@@ -444,11 +485,18 @@ def frozen(tag):
     changed = run("git", "diff", "--name-only", tag, "HEAD", "--", *paths)
     if changed:
         raise ExamError("changed since the freeze: " + ", ".join(changed.split()))
-    opened = HERE / "opened.json"
     commit = run("git", "rev-parse", f"{tag}^{{commit}}")
-    if opened.exists() and json.loads(opened.read_text(encoding="utf-8"))["frozen_at"] != commit:
-        raise ExamError(f"{tag} is not the commit at which the exam was opened")
-    print(f"{len(paths)} frozen paths identical to {tag} ({commit})")
+    if not before_opening:
+        if not (HERE / "opened.json").exists():
+            raise ExamError("opened.json is missing")
+        opened = json.loads((HERE / "opened.json").read_text(encoding="utf-8"))
+        if opened["frozen_at"] != commit:
+            raise ExamError(f"{tag} is not the commit at which the exam was opened")
+        plain = pack(bytes.fromhex(opened["nonce"]), opened["questions"])
+        if hashlib.sha256(plain).hexdigest() != check_seal(tag)[2]["sha256"]:
+            raise ExamError("opened.json is not the question that was sealed")
+    print(f"{len(paths)} frozen paths identical to {tag} ({commit}),",
+          "not opened yet" if before_opening else "opened question matches the seal")
 
 
 def main(argv=None):
@@ -457,8 +505,11 @@ def main(argv=None):
     commands.add_parser("rehearse")
     for name in ("seal", "check"):
         commands.add_parser(name).add_argument("--repo", required=True, metavar="OWNER/NAME")
+    commands.choices["check"].add_argument("--rev", default="HEAD")
+    commands.add_parser("abandon").add_argument("reason", help="published; no local paths or names")
     commands.add_parser("open")
     commands.add_parser("frozen").add_argument("tag")
+    commands.choices["frozen"].add_argument("--before-opening", action="store_true")
     args = parser.parse_args(argv)
     try:
         if args.command == "rehearse":
@@ -466,11 +517,13 @@ def main(argv=None):
         elif args.command == "seal":
             seal(args.repo)
         elif args.command == "check":
-            check(args.repo)
+            check(args.repo, args.rev)
+        elif args.command == "abandon":
+            abandon(args.reason)
         elif args.command == "open":
             open_sealed()
         else:
-            frozen(args.tag)
+            frozen(args.tag, args.before_opening)
     except ExamError as error:
         print("error:", error, file=sys.stderr)
         return 1

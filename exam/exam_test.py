@@ -230,9 +230,17 @@ class Repository(unittest.TestCase):
             exam.open_sealed(self.opened)
         return json.loads(self.opened.read_text(encoding="utf-8"))
 
-    def frozen(self):
+    def frozen(self, before_opening=False):
         with contextlib.redirect_stdout(io.StringIO()):
-            exam.frozen("freeze")
+            exam.frozen("freeze", before_opening)
+
+    def write_log(self, *events):
+        numbered, number = [], 0
+        for event in events:
+            number += event == "attempt"
+            numbered.append(json.dumps({"event": event, "number": number}) + "\n")
+        self.log.write_text("".join(numbered), encoding="utf-8", newline="\n")
+        self.commit()
 
     def test_seal_then_open(self):
         out = self.seal()
@@ -275,6 +283,53 @@ class Repository(unittest.TestCase):
         self.assertNotIn(MARK, self.log.read_text(encoding="utf-8"))
         opened = self.open()
         self.assertEqual((opened["attempts"], opened["failures"]), (4, ["ValueError", "no", "no"]))
+
+    def test_a_rejected_draw_is_still_searched_for_on_disk(self):
+        seen = []
+        with self.assertRaisesRegex(exam.ExamError, "6 candidates"):
+            self.seal(generate=lambda prompt: {group: [candidate("a")] for group in exam.GROUPS},
+                      trace=lambda found, since: seen.append(found))
+        self.assertEqual(len(seen), 1)
+
+    def test_order_of_events(self):
+        for number, events in enumerate((
+            ["sealed"], ["stored"], ["failed"], ["attempt", "stored"], ["attempt", "attempt"],
+            ["attempt", "sealed", "attempt"], ["attempt", "sealed", "stored", "attempt"],
+            ["attempt", "sealed", "stored", "attempt", "sealed", "stored"],
+            ["attempt", "failed", "sealed", "stored"], ["attempt", "sealed", "stored", "failed"],
+        )):
+            with self.subTest(events):
+                self.git("checkout", "-q", "-b", f"case{number}", "origin/main")
+                self.write_log(*events)
+                with self.assertRaisesRegex(exam.ExamError, "out of order"):
+                    exam.read_log()
+        self.git("checkout", "-q", "-b", "number", "origin/main")
+        self.log.write_text('{"event": "attempt", "number": 2}\n', encoding="utf-8", newline="\n")
+        self.commit()
+        with self.assertRaisesRegex(exam.ExamError, "out of order"):
+            exam.read_log()
+        self.git("checkout", "-q", "-b", "good", "origin/main")
+        self.write_log("attempt", "failed", "attempt", "sealed", "failed", "attempt", "sealed", "stored")
+        self.assertEqual(len(exam.read_log()), 8)
+
+    def test_an_interrupted_attempt_is_not_redrawn_silently(self):
+        real = exam.record
+        def broken(event, **details):
+            if event == "stored":
+                raise exam.ExamError("disk full")
+            real(event, **details)
+        with mock.patch.object(exam, "record", broken), self.assertRaises(exam.ExamError):
+            self.seal()
+        self.assertEqual((self.events(), len(self.keys)), (["attempt", "sealed"], 1))
+        with self.assertRaisesRegex(exam.ExamError, "interrupted"):
+            self.seal()
+        exam.abandon("disk full")
+        with self.assertRaisesRegex(exam.ExamError, "no attempt"):
+            exam.abandon("again")
+        self.seal()
+        self.assertEqual(self.open()["failures"], ["abandoned: disk full"])
+        with self.assertRaisesRegex(exam.ExamError, "no attempt"):
+            exam.abandon("after the seal")
 
     def test_an_unprotected_environment_stops_before_any_attempt(self):
         def fail(_):
@@ -347,13 +402,34 @@ class Repository(unittest.TestCase):
             with self.assertRaises(exam.ExamError):
                 exam.check("o/r")
 
+    def test_the_sealing_code_can_judge_another_commit(self):
+        self.seal()
+        trusted = json.loads(self.log.read_text(encoding="utf-8").splitlines()[0])["commit"]
+        self.git("tag", "good")
+        with (self.exam / "exam.py").open("a") as tool:
+            tool.write("\n")
+        self.commit()
+        self.git("tag", "bad")
+        self.git("checkout", "-q", trusted)
+        with mock.patch.object(exam, "check_repository", lambda repo: None), \
+                contextlib.redirect_stdout(io.StringIO()):
+            exam.check("o/r", "good")
+            with self.assertRaisesRegex(exam.ExamError, "exam/exam.py"):
+                exam.check("o/r", "bad")
+
     def test_frozen(self):
         self.seal()
         self.git("tag", "freeze")
-        self.frozen()
-        self.open()
+        self.frozen(before_opening=True)
+        with self.assertRaisesRegex(exam.ExamError, "missing"):
+            self.frozen()
+        opened = self.open()
         self.commit()
         self.frozen()
+        opened["questions"]["driven"]["speed"] = "slower"
+        self.opened.write_text(json.dumps(opened), encoding="utf-8")
+        with self.assertRaisesRegex(exam.ExamError, "not the question"):
+            self.frozen()
         (self.root / "src" / "a.v").write_text("module b; endmodule\n")
         with self.assertRaisesRegex(exam.ExamError, "uncommitted"):
             self.frozen()
@@ -368,7 +444,7 @@ class Repository(unittest.TestCase):
         (self.root / "src" / "a.v").write_text("module b; endmodule\n")
         self.commit()
         with self.assertRaisesRegex(exam.ExamError, "src/a.v"):
-            self.frozen()
+            self.frozen(before_opening=True)
 
     def test_a_moved_freeze_tag_is_refused(self):
         self.seal()
@@ -384,8 +460,8 @@ class Repository(unittest.TestCase):
         self.push()
         self.seal()
         self.git("tag", "freeze")
-        with self.assertRaises(exam.ExamError):
-            self.frozen()
+        with self.assertRaisesRegex(exam.ExamError, "cat-file"):
+            self.frozen(before_opening=True)
 
 
 class Protection(unittest.TestCase):
@@ -401,15 +477,22 @@ class Protection(unittest.TestCase):
         "repos/o/r/rules/branches/main": [{"type": "deletion"}, {"type": "non_fast_forward"}],
     }
 
-    def check(self, **changes):
+    def check(self, origin="https://github.com/o/r.git", **changes):
         replies = {**self.GOOD, **changes}
         with tempfile.TemporaryDirectory() as folder, mock.patch.object(exam, "HERE", Path(folder)), \
+                mock.patch.object(exam, "run", lambda *command: origin), \
                 mock.patch.object(exam, "github", lambda path: replies[path]):
             (Path(folder) / "setup.json").write_text(json.dumps(SETUP))
             exam.check_repository("o/r")
 
     def test_protected(self):
-        self.check()
+        for origin in ("https://github.com/o/r.git", "https://github.com/O/r", "git@github.com:o/r.git"):
+            self.check(origin)
+
+    def test_origin_is_another_repository(self):
+        for origin in ("https://github.com/o/other", "https://github.com.example.com/o/r", "https://example.com/o/r"):
+            with self.subTest(origin), self.assertRaisesRegex(exam.ExamError, "origin"):
+                self.check(origin)
 
     def test_unprotected(self):
         repo, env, tags, rules = self.GOOD
@@ -495,8 +578,14 @@ class Traces(unittest.TestCase):
         self.assertNotIn(MARK, self.check("nothing here"))
 
     def test_question_text_in_a_file(self):
-        with self.assertRaisesRegex(exam.ExamError, "^1 files"):
+        with self.assertRaisesRegex(exam.ExamError, "in 1 files"):
             self.check(json.dumps({"text": '"µ" ' + self.TEXT}))
+
+    def test_an_unreadable_file_is_not_a_pass(self):
+        with mock.patch.object(exam.time, "sleep", lambda _: None), \
+                mock.patch.object(exam.Path, "read_bytes", side_effect=PermissionError), \
+                self.assertRaisesRegex(exam.ExamError, "1 changed files unreadable"):
+            self.check("nothing here")
 
     def test_older_files_are_not_the_cli(self):
         self.check(self.TEXT, since=time.time() + 60)
