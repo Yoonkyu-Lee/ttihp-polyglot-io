@@ -37,7 +37,7 @@ initial begin
     #7 clk = 0;
   end
   $writememb("result.mem", `DMEM);
-  if ($test$plusargs("serial")) $writememb("result.prog", `PMEM);
+  if ($test$plusargs("serial") || $test$plusargs("reload")) $writememb("result.prog", `PMEM);
 `ifdef REGFILE
   // Measurement: 024a705 writes rf two edges after execution. Snapshot
   // SRAM first, then retire exactly those two pending register writes.

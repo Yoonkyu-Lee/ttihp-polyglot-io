@@ -16,10 +16,11 @@ import sys
 from tempfile import TemporaryDirectory
 
 from model import Model
-from port_stimulus import gated, long_periods, port_races, port_restart, rx_config, words
+from port_stimulus import (cross, gate_history, gated, inactive, long_periods, port_races,
+                           port_restart, routing, rx_config, sticky, top_period, turnaround, words)
 from stimulus import (BOUNDARIES, CORE, PORT, Observed, ResetSync, controls, core, deadlines,
                       directed, filters, flow, interleaved, links, masks, mixed, pin_conditions, ports,
-                      reset, resize_filter, serial, straight)
+                      loader_edges, reset, resize_filter, serial, straight, wait_edges)
 
 TEST = Path(__file__).resolve().parent
 ROOT = TEST.parent
@@ -32,6 +33,10 @@ class Mismatch(AssertionError):
 
 
 class ReplayTimeout(TimeoutError):
+    pass
+
+
+class SRAMViolation(AssertionError):
     pass
 
 
@@ -83,7 +88,7 @@ def invoke(args, cwd, timeout=180):
     return process.stdout
 
 
-def compile_rtl(work, src=ROOT / "src", regs=None):
+def compile_rtl(work, src=ROOT / "src", regs=None, *, override=None, timeout=180):
     _, names = project(src / "info.yaml") if (src / "info.yaml").is_file() else project()
     image = work / "lockstep.vvp"
     args = ["iverilog", "-g2012", "-DSIM", "-DFUNCTIONAL", "-DLOCKSTEP",
@@ -93,7 +98,8 @@ def compile_rtl(work, src=ROOT / "src", regs=None):
             raise ValueError("expected a hierarchical 32 x 16 register memory name")
         args.append("-DREGFILE=user_project." + regs)
     invoke(args + [str(p) for p in sorted((TEST / "sram_model").glob("*.v"))]
-           + [str(src / name) for name in names] + [str(TEST / "tb.v")], work)
+           + [str(override if override and name == override.name else src / name) for name in names]
+           + [str(TEST / "tb.v")], work, timeout=timeout)
     return image
 
 
@@ -152,20 +158,25 @@ class Trace:
         self.records.extend((rst, ui, uio, uo, oe, out & oe))
         return uo, out, oe
 
-    def compare(self, image, context, regs=None):
+    def compare(self, image, context, regs=None, *, timeout=None):
         cycles = len(self.records)//6
         with scratch() as work:
-            args = ["vvp", str(image), f"+cycles={cycles}"]
+            args = ["vvp", "-n", str(image), f"+cycles={cycles}"]
             if self.load:
                 args.append("+serial")
             else:
+                if self.model.program != self.program:
+                    args.append("+reload")
                 for name, words in (("program", self.program), ("data", self.data)):
                     (work / (name+".hex")).write_text("".join(f"{x:x}\n" for x in words))
             (work / "trace.bin").write_bytes(self.records)
             try:
-                log = invoke(args, work, timeout=replay_timeout(cycles))
+                limit = replay_timeout(cycles)
+                log = invoke(args, work, timeout=min(limit, timeout) if timeout is not None else limit)
             except subprocess.TimeoutExpired as error:
                 raise ReplayTimeout(f"{context} {cycles} clocks exceeded {error.timeout}s") from error
+            if "ERROR: A_DLY must" in log:
+                raise SRAMViolation(f"{context} SRAM requires A_DLY tied high")
             fail = re.search(r"MISMATCH (\d+) (.*)", log)
             if fail:
                 details = describe(self.records, int(fail[1]), self.program, self.data, self.load)
@@ -176,8 +187,8 @@ class Trace:
             if f"COMPLETE {cycles} {checked}" not in log.splitlines() or "ERROR:" in log:
                 raise RuntimeError(f"{context} incomplete RTL run: {log[-500:]}")
             check_words(work / "result.mem", self.model.data, 16, context)
-            if self.load:
-                check_words(work / "result.prog", self.program, 32, context)
+            if self.load or self.model.program != self.program:
+                check_words(work / "result.prog", self.model.program, 32, context)
             if regs:
                 check_words(work / "result.regs", sum(self.model.regs, []), 16, context)
         return checked
@@ -185,6 +196,12 @@ class Trace:
 
 def reference(case):
     trace = Trace(case.program, case.data, case.serial, observe=True)
+    if case.reload:
+        for record in case.reload:
+            trace.step(*record)
+        for record in reset():
+            trace.step(*record)
+        trace.step(0, 0, True)
     if case.restart:
         for ui, uio in case.inputs[:case.restart_at]:
             trace.step(ui, uio)
@@ -217,13 +234,17 @@ def cases(seeds, no_ports=False, include_serial=True):
             if i % 8 == 0:
                 yield seed, long_periods(seed)
     yield seeds[0], core(seeds[0], restart=True)
-    for generate in (flow, straight, links, deadlines, controls, pin_conditions, masks,
+    if not no_ports:
+        for generate in (cross, routing, inactive, sticky, gate_history, turnaround, top_period):
+            yield seeds[0], generate(seeds[0])
+    for generate in (flow, straight, links, deadlines, controls, pin_conditions, masks, wait_edges,
                      filters, resize_filter):
         yield seeds[0], generate(seeds[0])
     for case in directed():
         if not no_ports or case.name in ("filter", "threshold", "actions"):
             yield seeds[0], case
     if include_serial:
+        yield seeds[0], loader_edges(seeds[0])
         yield seeds[0], core(seeds[0], load=True)
 
 

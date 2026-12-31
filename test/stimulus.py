@@ -103,6 +103,42 @@ class Case:
     serial: bool = False
     restart: bool = False
     restart_at: int = 253
+    reload: tuple = ()
+
+
+def loader_edges(seed):
+    """Reload a prefix of an already runnable image, then abandon a partial word."""
+    rng = Random(seed ^ 0x10ad)
+    program = IDLE.copy()
+    program[:4] = [wait(3, 16), wait(4, 8), wait(3, 17), 0x80040000]
+    words = [wait(3, 18), wait(4, 9), 0x80040002] + [rng.getrandbits(32) for _ in range(6)]
+    records = [(0, 0, True)]*19 + [(128, 0, False)]*9 + [(130, 0, False)] + [(130, 0, True)]*6
+    records.extend([(0, 0, True)]*4)
+    for i in range(32*len(words)+31):
+        bit = words[i//32] >> (31-i%32) & 1 if i < 32*len(words) else 1
+        # UI0 may change outside [-1,+2] around a rising strobe. Keep UI1
+        # high past that window on some bits to separate rising and falling.
+        width = rng.randint(2, 6)
+        for d in range(-1, width+rng.randint(1, 3)):
+            ui = (bit if d <= 2 else 1-bit) | (2 if 0 <= d < width else 0)
+            records.append((ui | rng.randrange(64) << 2, rng.randrange(256), True))
+    records.extend([(0, 0, True)]*6)
+    return Case("loader_edges", program, [rng.randrange(65536) for _ in program],
+                [(0, 0)]*40, reload=tuple(records))
+
+
+def wait_edges(seed):
+    rng = Random(seed ^ 0x101)
+    program = IDLE.copy()
+    for t in range(4):
+        pin = 8+t
+        code = [wait(3, 16+t), mov(7, 0)]
+        for act in (3, 4, 5, 6, 7, 1, 2):
+            code += [mov(1, rng.choice((0x8001, 0xff01))), wait(act, pin, t) | 1 << 22,
+                     log_word(7, 1, 256*t+act), wait(0, index=t, level=0)]
+        program[t*256:t*256+len(code)] = code
+    return Case("wait_edges", program, [0]*1024,
+                [(15 if 28 <= n % 48 < 39 else 0, rng.randrange(256)) for n in range(350)])
 
 
 def core(seed, load=False, restart=False):
@@ -197,6 +233,11 @@ def directed():
     yield scenario("clear_udf", tx + [CLEAR] + read, [(11, 1)])
     yield scenario("get", [cfg(5, 0xa801), GET, GET, out(0), GET, out(0)] + read,
                    [(7, 3), (8, 0), (11, 1), (12, 0), (23, 3)])
+    # Both sampled bits are zero. A high level entirely between selected
+    # edges must not enter the partially assembled receive word.
+    yield scenario("between_edges", [cfg(6, 0x1000), cfg(5, 0xa801), GET, out(0),
+                                    mov(7, 0), log_word(7, 0, 2)],
+                   [(11, 1), (12, 0), (14, 2), (16, 0), (19, 1), (20, 0)])
     yield scenario("overflow", [cfg(5, 0xa801), NOP, CLEAR] + read + [GET, out(0)],
                    [(5, 3), (6, 0), (11, 1)])
     yield scenario("false", [cfg(8, 5), cfg(5, 0x8801)] + read + [GET, out(0)],

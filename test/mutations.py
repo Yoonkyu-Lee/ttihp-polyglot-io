@@ -1,6 +1,7 @@
-"""Inject one RTL defect per isolated build. Only a model mismatch kills it."""
+"""Inject one RTL defect per build. Count mismatches and explicit SRAM assertions separately."""
 
 import argparse
+import os
 from dataclasses import dataclass
 from shutil import copyfile
 import sys
@@ -339,7 +340,14 @@ def main(argv=None):
     parser.add_argument("--regs", default=REGS)
     parser.add_argument("--rev", default="HEAD")
     parser.add_argument("--no-ports", action="store_true")
+    parser.add_argument("--auto", action="store_true", help="generate single-site edits from RTL at --rev")
+    parser.add_argument("--jobs", type=int, default=min(os.cpu_count() or 1, 10))
     args = parser.parse_args(argv)
+    if args.auto:
+        if args.no_ports or args.jobs < 1:
+            parser.error("--auto requires a positive worker count and the full RTL")
+        from auto_mutations import campaign
+        return campaign(args.rev, args.seed, args.regs, args.jobs)
     faults = core_faults() + boundary_faults()
     if not args.no_ports:
         faults += port_faults()
