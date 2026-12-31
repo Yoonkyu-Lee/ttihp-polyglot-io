@@ -41,8 +41,8 @@ WORKFLOW = ".github/workflows/exam.yaml"
 LOG = "exam/seal.jsonl"
 OPENED = "exam/opened.json"
 # The script writes "failed" only before a question is sealed. After that only the owner may give it up.
-FOLLOWS = {None: {"attempt"}, "failed": {"attempt"}, "void": {"attempt"}, "attempt": {"sealed", "failed", "void"},
-           "sealed": {"stored", "void"}, "stored": {"void"}}
+FOLLOWS = {None: {"attempt"}, "attempt": {"sealed", "failed", "void"}, "failed": {"attempt", "void"},
+           "sealed": {"stored", "void"}, "stored": {"void"}, "void": {"attempt"}}
 RETRY = (5, 20, 60)  # seconds; a lost connection must not cost a sealed question
 # One-time pad. The fixed size hides the length. In base64 it fits a GitHub secret (48 KB) and a
 # Windows environment variable (32767 characters).
@@ -81,19 +81,20 @@ EXCLUDED = {
 TEXT = {"type": "string", "minLength": 1}
 TEXTS = {"type": "array", "items": TEXT, "minItems": 3}
 NUMBER = {"type": "number", "minimum": 0}
+COUNTED = {"type": "integer", "minimum": 0}
 CANDIDATE = {
     "name": TEXT,
     "aliases": {"type": "array", "items": TEXT},
     "role": TEXT,
     "speed": TEXT,
-    "inputs": NUMBER,
-    "outputs": NUMBER,
-    "bidirectional": NUMBER,
+    "inputs": COUNTED,
+    "outputs": COUNTED,
+    "bidirectional": COUNTED,
     "fastest_response_ns": {"type": ["number", "null"], "minimum": 0},
     "fastest_response_between": TEXT,
     "fastest_toggle_mhz": NUMBER,
     "shortest_pulse_ns": NUMBER,
-    "data_bytes": NUMBER,
+    "data_bytes": COUNTED,
     "required_behaviours": TEXTS,
     "pass_conditions": TEXTS,
     "out_of_scope": {"type": "array", "items": TEXT},
@@ -206,9 +207,10 @@ def check_traces(questions, since, names=True):
                     if len(t) >= 6]  # shorter names also occur by chance
     home = Path.home()
     found, unread = 0, []
+    temp = Path(tempfile.gettempdir())
     for root in (home / ".claude", home / ".claude.json", home / ".paseo", home / ".cache",
-                 home / "AppData/Roaming/Claude", home / "AppData/Local/claude-cli-nodejs",
-                 Path(tempfile.gettempdir())):
+                 home / "AppData/Roaming/Claude", home / "AppData/Local/claude-cli-nodejs", temp):
+        temporary = root == temp
         if os.name == "nt":
             root = Path("\\\\?\\" + str(root.resolve()))  # otherwise paths over 259 characters look missing
         closed = []
@@ -217,14 +219,17 @@ def check_traces(questions, since, names=True):
             try:
                 if patiently(path.stat).st_mtime >= since:
                     data = patiently(lambda path=path: read_shared(path))
-                    found += any(phrase in data for phrase in phrases)
+                    hits = [phrase for phrase in phrases if phrase in data]
+                    found += bool(hits)
+                    if hits and not names:  # rehearsal questions are no secret, so show what to look into
+                        print("found in", path, hits[:3], file=sys.stderr)
             except FileNotFoundError:
                 pass
             except OSError:
                 unread.append(path)
-        for folder in (Path(error.filename) for error in closed):
-            try:  # other programs leave closed folders behind; only one that changed during the draw matters
-                if patiently(folder.stat).st_mtime >= since:
+        for folder in (Path(error.filename) for error in closed if not isinstance(error, FileNotFoundError)):
+            try:  # other programs leave closed folders behind in the temporary directory
+                if not temporary or patiently(folder.stat).st_mtime >= since:
                     unread.append(folder)
             except FileNotFoundError:
                 pass
@@ -277,7 +282,8 @@ def fits(group, candidate, setup):
         all(candidate[pins] <= limits[pins] for pins in ("inputs", "outputs", "bidirectional"))
         and (response is None or response >= limits["min_response_ns"])
         and candidate["fastest_toggle_mhz"] <= limits["max_pin_toggle_mhz"]
-        and candidate["shortest_pulse_ns"] >= limits["min_pulse_ns"]
+        and limits["min_pulse_ns"] <= candidate["shortest_pulse_ns"]
+        and candidate["shortest_pulse_ns"] * candidate["fastest_toggle_mhz"] <= 500  # half a period
         and candidate["data_bytes"] <= limits["data_bytes"]
         and (group != "driven" or candidate["fastest_toggle_mhz"] >= floors["driven_min_toggle_mhz"])
         and (group != "followed" or response is not None and response <= floors["followed_max_response_ns"])
@@ -360,7 +366,7 @@ def persist(action, *args):
     return action(*args)
 
 
-def github(path):
+def github(path, key=None):
     """Read the public API, all pages of a list. Every setting checked here is readable without signing in."""
     token = os.environ.get("GH_TOKEN")
     headers = {"Accept": "application/vnd.github+json", **({"Authorization": f"Bearer {token}"} if token else {})}
@@ -369,9 +375,9 @@ def github(path):
         while url:
             with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=30) as reply:
                 page = json.load(reply)
-                if not isinstance(page, list):
+                if key is None and not isinstance(page, list):
                     return page
-                items += page
+                items += page if key is None else page[key]
                 following = re.search(r'<(https://api\.github\.com/[^>]+)>; rel="next"', reply.headers.get("Link", ""))
                 url = following and following[1]
         return items
@@ -428,17 +434,16 @@ def check_repository(repo, tag):
 
 
 def check_publication(repo, log):
-    """GitHub's own record: main was never rewritten and each step of the seal was public before the next one."""
+    """GitHub's own record: main was never rewritten and each entry of the log was public before the next one."""
     activity = github(f"repos/{repo}/activity?ref=refs/heads/main&per_page=100")
     pushed = {item["after"]: item["timestamp"] for item in activity}
-    first = next(entry for entry in log if entry["event"] == "attempt")
-    steps = [pushed.get(entry["recorded_in"]) for entry in (first, *log[-3:])]
-    if None in steps:
-        raise ExamError("GitHub has no separate push for a step of the seal")
+    steps = [pushed.get(entry["recorded_in"]) for entry in log]
+    if None in steps or steps != sorted(steps):
+        raise ExamError("GitHub has no separate push, in this order, for every entry of the seal log")
     if any(item["activity_type"] in ("force_push", "branch_deletion", "branch_creation")
            and item["timestamp"] >= steps[0] for item in activity):
         raise ExamError("main was rewritten after the first attempt")
-    return steps[1:]
+    return steps[-3:]
 
 
 def list_secrets(repo):
@@ -456,21 +461,21 @@ def check_delivery(repo):
     """Send a test value first: without a way to deliver the key, a sealed question is lost."""
     if not shutil.which("gh"):
         raise ExamError("gh is not on the PATH")
-    if SECRET in list_secrets(repo):
-        raise ExamError(f"environment '{ENVIRONMENT}' still holds an older key; the owner has to delete it")
+    if {SECRET, PROBE} & set(list_secrets(repo)):
+        raise ExamError(f"environment '{ENVIRONMENT}' still holds an older key or test value; the owner deletes it")
     send_key(repo, "test", PROBE)
     run("gh", "secret", "delete", PROBE, "--env", ENVIRONMENT, "--repo", repo)
 
 
 def exam_files(rev):
-    """Blob of every file that handles the key or the question. They must not change after the seal."""
+    """Mode and blob of every file that handles the key or the question. They must not change after the seal."""
     found = {}
-    for line in run("git", "ls-tree", "-r", rev, "--", "exam", ".github").splitlines():
-        blob, path = line.split()[2], line.split("\t")[1]
+    for line in filter(None, run("git", "ls-tree", "-rz", rev, "--", "exam", ".github").split("\0")):
+        (mode, _, blob), path = line.split("\t")[0].split(), line.split("\t")[1]
         if path in (LOG, OPENED):
             continue
         if path == WORKFLOW or path.startswith("exam/"):
-            found[path] = blob
+            found[path] = f"{mode} {blob}"
         elif re.search("environment|secrets", run("git", "cat-file", "-p", blob), re.I):
             raise ExamError(f"{path} could reach the key: only the exam workflow may name an environment or secrets")
     return found
@@ -489,7 +494,7 @@ def read_log(rev="HEAD"):
             raise ExamError("several entries of the seal log came in one commit")
         log += [{**json.loads(line), "recorded_in": commit} for line in now[len(lines):]]
         lines = now
-    last, number = None, 0
+    last, number, files = None, 0, None
     for entry in log:
         number += entry["event"] == "attempt"
         if entry["event"] not in FOLLOWS[last] or entry["number"] != number:
@@ -498,10 +503,17 @@ def read_log(rev="HEAD"):
         if last == "attempt" and (entry["commit"] != run("git", "rev-parse", entry["recorded_in"] + "^")
                                   or entry["files"] != exam_files(entry["commit"])):
             raise ExamError("an attempt does not match the commit it started from")
+        # Otherwise the limits or the prompt could be tuned until a draw pleases.
+        if last == "attempt" and files not in (None, entry["files"]):
+            raise ExamError("the exam files changed after a failed attempt without the owner's void")
+        files = {"attempt": entry.get("files"), "void": None}.get(last, files)
     return log
 
 
 def record(event, **details):
+    # Nothing but the entry may be published, also when somebody else commits here during the draw.
+    if persist(run, "git", "ls-remote", "origin", "refs/heads/main").split()[:1] != [run("git", "rev-parse", "HEAD")]:
+        raise ExamError("HEAD is no longer the public main")
     with (ROOT / LOG).open("a", encoding="utf-8", newline="\n") as log:
         log.write(json.dumps({"event": event, **details}) + "\n")
     run("git", "add", "--", LOG)
@@ -534,8 +546,10 @@ def seal(repo, generate=ask_claude, trace=check_traces, check=check_repository, 
         raise ExamError("already sealed")
     if "attempt" not in FOLLOWS[last]:
         raise ExamError("the last attempt is still open; finish it with confirm, or the owner gives it up with void")
-    deliverable(repo)
     head = run("git", "rev-parse", "HEAD")
+    if last == "failed" and exam_files(head) != next(e["files"] for e in reversed(log) if e["event"] == "attempt"):
+        raise ExamError("the exam files changed after a failed attempt; only the owner can allow that, with void")
+    deliverable(repo)
     prompt = build_prompt(setup)
     number = 1 + sum(entry["event"] == "attempt" for entry in log)
     # Public before anything is drawn, so that a discarded draw cannot be hidden.
@@ -578,10 +592,19 @@ def confirm(repo, check=check_repository, secrets_in=list_secrets):
     record("stored", number=log[-1]["number"])
 
 
-def void(repo, reason, check=check_repository):
+def ask_owner(number):
+    if not sys.stdin.isatty():
+        raise ExamError("void is the owner's decision, so the owner runs it in a terminal")
+    print(f"Attempt {number} will be given up for good, and the reason is published.")
+    if input(f"Type {number} to confirm: ").strip() != str(number):
+        raise ExamError("not confirmed")
+
+
+def void(repo, reason, check=check_repository, agree=ask_owner):
     log, last = open_log(repo, check)
     if "void" not in FOLLOWS[last]:
-        raise ExamError("no attempt is open")
+        raise ExamError("there is nothing to give up")
+    agree(log[-1]["number"])
     record("void", number=log[-1]["number"], reason=reason)
 
 
@@ -598,12 +621,20 @@ def check_seal(rev="HEAD"):
     return log, attempt, sealed
 
 
+def check_current(log):
+    """A question that was given up on main after the freeze must not be opened."""
+    run("git", "fetch", "-q", "origin", "refs/heads/main")
+    if read_log("FETCH_HEAD") != log:
+        raise ExamError("the seal log on main is another one than at this commit")
+
+
 def check(repo, tag=None):
     rev = tag or "HEAD"
     log, attempt, sealed = check_seal(rev)
     if tag and tag != freeze_tag(log):
         raise ExamError(f"this question may be opened only with the tag '{freeze_tag(log)}'")
     commit = tag_commit(tag) if tag else run("git", "rev-parse", "HEAD")
+    check_current(log)
     check_repository(repo, freeze_tag(log))
     times = check_publication(repo, log)
     for entry in log:
@@ -614,21 +645,22 @@ def check(repo, tag=None):
     print("not visible here: who may bypass the rules for main and the freeze tags. Only the owner sees that list")
 
 
+def summary(log):
+    """What opened.json says about the seal, all of it taken from the log."""
+    return {"attempts": log[-1]["number"], "sha256": log[-2]["sha256"],
+            "failures": [entry["reason"] for entry in log if entry["event"] in ("failed", "void")]}
+
+
 def open_sealed():
     key = os.environ.get(SECRET)
     if not key:
         raise ExamError(f"{SECRET} is empty")
-    log, attempt, sealed = check_seal()
+    log, _, sealed = check_seal()
+    check_current(log)
     tag, head = freeze_tag(log), run("git", "rev-parse", "HEAD")
     if os.environ.get("GITHUB_REF_NAME") != tag or tag_commit(tag) != head:
         raise ExamError(f"this question may be opened only at the tag '{tag}'")
-    opened = {
-        "frozen_at": head,
-        "attempts": attempt["number"],
-        "failures": [entry["reason"] for entry in log if entry["event"] in ("failed", "void")],
-        "sha256": sealed["sha256"],
-        **decrypt(sealed, key),
-    }
+    opened = {"frozen_at": head, **summary(log), **decrypt(sealed, key)}
     (ROOT / OPENED).write_text(json.dumps(opened, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     print("opened, hash matches", sealed["sha256"], "at", opened["frozen_at"])
 
@@ -644,9 +676,12 @@ def frozen(repo, tag, before_opening=False):
     setup = json.loads(run("git", "show", f"{tag}:exam/setup.json"))
     commit = run("git", "rev-parse", f"{tag}^{{commit}}") if before_opening else tag_commit(tag)
     kept = [path for path in run("git", "ls-tree", "-rz", "--name-only", tag).split("\0") if is_frozen(path, setup)]
-    now = (run("git", "diff", "-z", "--name-only", "--no-renames", tag)
-           + "\0" + run("git", "ls-files", "-z", "--others", "--exclude-standard")).split("\0")
-    changed = sorted({path for path in now if path and is_frozen(path, setup)})
+    run("git", "merge-base", "--is-ancestor", tag, "HEAD")
+    names = ("-z", "--name-only", "--no-renames")
+    touched = [run("git", "log", "-m", "--format=", *names, f"{tag}..HEAD"),  # also what a later commit put back
+               run("git", "diff", "--cached", *names, tag), run("git", "diff", *names, tag),
+               run("git", "ls-files", "-z", "--others", "--exclude-standard")]
+    changed = sorted({path for path in "\0".join(touched).split("\0") if path and is_frozen(path, setup)})
     if changed:
         raise ExamError("changed since the freeze: " + ", ".join(changed))
     if not before_opening:
@@ -654,14 +689,16 @@ def frozen(repo, tag, before_opening=False):
         if not (ROOT / OPENED).exists():
             raise ExamError("opened.json is missing")
         opened = json.loads((ROOT / OPENED).read_text(encoding="utf-8"))
-        runs = github(f"repos/{repo}/actions/workflows/exam.yaml/runs?per_page=100")["workflow_runs"]
+        runs = github(f"repos/{repo}/actions/workflows/exam.yaml/runs?per_page=100", "workflow_runs")
         runs = [found for found in runs if found["head_branch"] == tag]
         if tag != freeze_tag(log) or opened["frozen_at"] != commit \
                 or {found["head_sha"] for found in runs} != {commit} \
                 or "success" not in {found["conclusion"] for found in runs}:
             raise ExamError(f"{tag} is not the only commit at which GitHub opened the exam")
         plain = pack(bytes.fromhex(opened["nonce"]), opened["questions"])
-        if hashlib.sha256(plain).hexdigest() != sealed["sha256"]:
+        if hashlib.sha256(plain).hexdigest() != sealed["sha256"] \
+                or set(opened) != {"frozen_at", "nonce", "questions", *summary(log)} \
+                or any(opened[name] != value for name, value in summary(log).items()):
             raise ExamError("opened.json is not the question that was sealed")
     print(f"{len(kept)} frozen files identical to {tag} ({commit}),",
           "not opened yet" if before_opening else "opened question matches the seal")

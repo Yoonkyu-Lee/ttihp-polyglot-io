@@ -66,10 +66,15 @@ class Draw(unittest.TestCase):
                        {"fastest_toggle_mhz": 26}, {"data_bytes": 1025}, {"required_behaviours": ["a"]},
                        {"pass_conditions": []}, {"sources": [{"title": "t", "url": "book", "sections": "1"}]},
                        {"fastest_toggle_mhz": 0.0001}, {"fastest_response_ns": 2000000},
-                       {"fastest_response_ns": None}, {"shortest_pulse_ns": 19},
+                       {"fastest_response_ns": None}, {"shortest_pulse_ns": 19}, {"shortest_pulse_ns": 501},
                        {"out_of_scope": ["x" * exam.CANDIDATE_SIZE]}):
             with self.subTest(change), self.assertRaisesRegex(exam.ExamError, "too few"):
                 exam.draw(questions(**change), SETUP)
+
+    def test_the_toggle_limit_counts_by_itself(self):
+        setup = {**SETUP, "limits": {**SETUP["limits"], "min_pulse_ns": 10}}
+        with self.assertRaisesRegex(exam.ExamError, "too few"):
+            exam.draw(questions(fastest_toggle_mhz=26, shortest_pulse_ns=15), setup)
 
     def test_each_group_has_its_own_floor(self):
         slow = questions()
@@ -250,7 +255,7 @@ class Repository(unittest.TestCase):
         return [json.loads(line)["event"] for line in self.log.read_text(encoding="utf-8").splitlines()]
 
     def void(self, reason="r"):
-        exam.void("o/r", reason, check=lambda repo, tag: None)
+        exam.void("o/r", reason, check=lambda repo, tag: None, agree=lambda number: None)
 
     def confirm(self, *names):
         exam.confirm("o/r", check=lambda repo, tag: None, secrets_in=lambda repo: names)
@@ -281,7 +286,7 @@ class Repository(unittest.TestCase):
         runs = [{"head_branch": tag, "head_sha": sha, "conclusion": conclusion} for sha in shas]
         runs.append({"head_branch": "freeze-9", "head_sha": "0" * 40, "conclusion": "success"})
         with contextlib.redirect_stdout(io.StringIO()), \
-                mock.patch.object(exam, "github", lambda path: {"workflow_runs": runs}):
+                mock.patch.object(exam, "github", lambda path, key: runs):
             exam.frozen("o/r", tag, before_opening)
 
     def add_entry(self, event, number, **changes):
@@ -351,7 +356,7 @@ class Repository(unittest.TestCase):
         for number, events in enumerate((
             ["sealed"], ["stored"], ["failed"], ["void"], ["attempt", "stored"], ["attempt", "attempt"],
             ["attempt", "sealed", "attempt"], ["attempt", "sealed", "failed"], ["attempt", "sealed", "sealed"],
-            ["attempt", "sealed", "stored", "attempt"], ["attempt", "failed", "void"],
+            ["attempt", "sealed", "stored", "attempt"], ["attempt", "void", "void"],
             ["attempt", "failed", "sealed", "stored"], ["attempt", "sealed", "stored", "failed"],
         )):
             with self.subTest(events):
@@ -365,9 +370,9 @@ class Repository(unittest.TestCase):
         with self.assertRaisesRegex(exam.ExamError, "out of order"):
             exam.read_log()
         self.git("checkout", "-q", "-b", "good", "origin/main")
-        self.write_log("attempt", "failed", "attempt", "sealed", "void", "attempt", "void", "attempt", "sealed",
-                       "stored", "void", "attempt")
-        self.assertEqual(len(exam.read_log()), 12)
+        self.write_log("attempt", "failed", "attempt", "sealed", "void", "attempt", "void", "attempt", "failed",
+                       "void", "attempt", "sealed", "stored", "void", "attempt")
+        self.assertEqual(len(exam.read_log()), 15)
 
     def test_each_entry_needs_its_own_commit(self):
         self.add_entry("attempt", 1)
@@ -399,7 +404,7 @@ class Repository(unittest.TestCase):
         with self.assertRaisesRegex(exam.ExamError, "never arrived"):
             self.confirm("OTHER")
         self.void("environment lost")  # a word that no other workflow may contain
-        with self.assertRaisesRegex(exam.ExamError, "no attempt"):
+        with self.assertRaisesRegex(exam.ExamError, "nothing to give up"):
             self.void("again")
         self.seal()
         self.assertEqual(self.open()["failures"], ["environment lost"])
@@ -426,6 +431,63 @@ class Repository(unittest.TestCase):
         self.assertEqual(self.git("rev-parse", "HEAD"), self.git("rev-parse", "origin/main"))
         with self.lose_connection(after="attempt"), self.assertRaisesRegex(exam.ExamError, "connection"):
             self.seal(generate=lambda prompt: self.fail("drawn before the attempt was public"))
+
+    def test_the_exam_files_stay_the_same_until_the_owner_gives_up(self):
+        with self.assertRaises(exam.ExamError):
+            self.seal(trace=lambda found, since: exam.run("git", "no-such-command"))
+        self.setup({**SETUP, "floors": {**SETUP["floors"], "followed_max_response_ns": 999999}})
+        self.push()
+        with self.assertRaisesRegex(exam.ExamError, "only the owner"):
+            self.seal()
+        self.git("checkout", "-q", "-b", "forged")
+        self.add_entry("attempt", 2)
+        self.commit()
+        with self.assertRaisesRegex(exam.ExamError, "without the owner's void"):
+            exam.read_log()
+        self.git("checkout", "-q", "main")
+        self.void("limits changed")
+        self.seal()
+        self.open()
+
+    def test_a_commit_during_the_draw_is_not_published(self):
+        def generate(prompt):
+            (self.root / "README.md").write_text("private\n")
+            self.commit()
+            return questions()
+        with self.assertRaisesRegex(exam.ExamError, "no longer the public main"):
+            self.seal(generate=generate)
+        self.assertEqual((self.events(), self.keys), (["attempt"], []))
+        self.assertEqual(self.git("show", "origin/main:README.md"), "one")
+
+    def test_a_given_up_question_cannot_be_opened(self):
+        self.seal()
+        self.tag()
+        self.check("freeze")
+        self.void("changed our minds")
+        with self.assertRaisesRegex(exam.ExamError, "log on main"):
+            self.check("freeze")
+        self.git("checkout", "-q", "freeze")
+        with self.assertRaisesRegex(exam.ExamError, "log on main"):
+            self.open(move=False)
+        self.assertFalse(self.opened.exists())
+
+    def test_only_the_owner_gives_up(self):
+        for tty, typed, message in ((False, "3", "terminal"), (True, "yes", "not confirmed"), (True, "3", None)):
+            stdin = mock.Mock(isatty=lambda: tty)
+            with self.subTest(tty=tty, typed=typed), mock.patch.object(exam.sys, "stdin", stdin), \
+                    mock.patch("builtins.input", lambda text: typed), contextlib.redirect_stdout(io.StringIO()):
+                if message:
+                    with self.assertRaisesRegex(exam.ExamError, message):
+                        exam.ask_owner(3)
+                else:
+                    exam.ask_owner(3)
+        with self.assertRaises(exam.ExamError):
+            self.seal(send=lambda repo, key: exam.run("git", "no-such-command"))
+        def refuse(number):
+            raise exam.ExamError("not confirmed")
+        with self.assertRaisesRegex(exam.ExamError, "not confirmed"):
+            exam.void("o/r", "r", check=lambda repo, tag: None, agree=refuse)
+        self.assertEqual(self.events(), ["attempt", "sealed"])
 
     def test_short_outages_do_not_cost_the_seal(self):
         tries = []
@@ -459,7 +521,7 @@ class Repository(unittest.TestCase):
         self.seal(check=lambda repo, tag: asked.append(tag))
         self.open()
         self.opened.unlink()
-        exam.void("o/r", "hardware changed", check=lambda repo, tag: asked.append(tag))
+        exam.void("o/r", "hardware changed", check=lambda repo, tag: asked.append(tag), agree=lambda number: None)
         self.seal(check=lambda repo, tag: asked.append(tag))
         self.assertEqual(asked, ["freeze", "freeze", "freeze-2"])
         with self.assertRaisesRegex(exam.ExamError, "'freeze-2'"):
@@ -530,12 +592,19 @@ class Repository(unittest.TestCase):
                 self.open()
             (self.root / path).write_bytes(before)
             self.commit()
-        (self.exam / "json.py").write_text("")
-        self.commit()
-        with self.assertRaisesRegex(exam.ExamError, "exam/json.py"):
+        for name in ("json.py", "새 파일.py"):
+            (self.exam / name).write_text("")
+            self.commit()
+            with self.assertRaisesRegex(exam.ExamError, f"exam/{name}"):
+                self.open()
+            (self.exam / name).unlink()
+            self.commit()
+        self.git("update-index", "--chmod=+x", "exam/exam.py")
+        self.git("commit", "-qm", "x")
+        with self.assertRaisesRegex(exam.ExamError, "exam/exam.py"):
             self.open()
-        (self.exam / "json.py").unlink()
-        self.commit()
+        self.git("update-index", "--chmod=-x", "exam/exam.py")
+        self.git("commit", "-qm", "x")
         self.open()
 
     def test_no_other_workflow_may_reach_the_key(self):
@@ -592,12 +661,18 @@ class Repository(unittest.TestCase):
             self.check("freeze")
 
     def test_each_step_was_public_in_time(self):
+        with self.assertRaises(exam.ExamError):
+            self.seal(trace=lambda found, since: exam.run("git", "no-such-command"))
         self.seal()
-        for position, step in enumerate(("stored", "sealed", "attempt")):
+        for position, step in enumerate(reversed(self.events())):
             history = self.history()
             del history[position]
-            with self.subTest(step), self.assertRaisesRegex(exam.ExamError, "no separate push"):
+            with self.subTest(step, missing=position), self.assertRaisesRegex(exam.ExamError, "no separate push"):
                 self.check(history=history)
+        history = self.history()
+        history[0]["timestamp"], history[1]["timestamp"] = history[1]["timestamp"], history[0]["timestamp"]
+        with self.assertRaisesRegex(exam.ExamError, "in this order"):
+            self.check(history=history)
         for kind in ("force_push", "branch_deletion", "branch_creation"):
             history = self.history()
             history.insert(0, {"after": "0" * 40, "timestamp": "2027-01-02T00:00:00Z", "activity_type": kind})
@@ -638,10 +713,13 @@ class Repository(unittest.TestCase):
         self.git("push", "-q", "origin", "freeze-2")
         with self.assertRaisesRegex(exam.ExamError, "only commit"):
             self.frozen(tag="freeze-2")
-        opened["questions"]["driven"]["speed"] = "slower"
-        self.opened.write_text(json.dumps(opened), encoding="utf-8")
-        with self.assertRaisesRegex(exam.ExamError, "not the question"):
-            self.frozen()
+        changed = json.loads(json.dumps(opened["questions"]))
+        changed["driven"]["speed"] = "slower"
+        for change in ({"questions": changed}, {"attempts": 2}, {"failures": ["x"]}, {"sha256": "0" * 64},
+                       {"note": "x"}):
+            self.opened.write_text(json.dumps({**opened, **change}), encoding="utf-8")
+            with self.subTest(change), self.assertRaisesRegex(exam.ExamError, "not the question"):
+                self.frozen()
 
     def test_only_listed_paths_may_change_after_the_freeze(self):
         self.seal()
@@ -651,20 +729,47 @@ class Repository(unittest.TestCase):
         self.frozen(before_opening=True)
         self.commit()
         self.frozen(before_opening=True)
+        base = self.git("rev-parse", "HEAD")
+        def refused():
+            with self.assertRaisesRegex(exam.ExamError, path):
+                self.frozen(before_opening=True)
         for path in ("src/a.v", "src/new.v", "plugin.py", "README.md.v", "fw/asm.py", "exam/setup.json",
                      "exam/new.py", exam.LOG, exam.WORKFLOW, ".github/workflows/new.yaml"):
             with self.subTest(path):
                 file = self.root / path
                 before = file.read_bytes() if file.exists() else None
+                def restore():
+                    file.unlink() if before is None else file.write_bytes(before)
                 file.write_text("two\n")
-                with self.assertRaisesRegex(exam.ExamError, path):
-                    self.frozen(before_opening=True)
+                refused()
+                self.git("add", "-A")
+                restore()
+                refused()  # staged only
+                file.write_text("two\n")
                 self.commit()
-                with self.assertRaisesRegex(exam.ExamError, path):
-                    self.frozen(before_opening=True)
-                file.unlink() if before is None else file.write_bytes(before)
+                restore()
+                refused()  # committed, put back in the working tree only
                 self.commit()
+                refused()  # committed and put back by another commit
+                self.git("reset", "-q", "--hard", base)
         self.git("mv", "src/a.v", "fw/a.v")
+        with self.assertRaisesRegex(exam.ExamError, "src/a.v"):
+            self.frozen(before_opening=True)
+        self.git("reset", "-q", "--hard", "freeze~1")
+        with self.assertRaisesRegex(exam.ExamError, "merge-base"):
+            self.frozen(before_opening=True)
+
+    def test_a_merge_cannot_carry_a_change(self):
+        self.seal()
+        self.git("tag", "freeze")
+        for text in ("two\n", "one\n"):  # changed in one merge, put back in the next
+            self.git("checkout", "-q", "-B", "side")
+            (self.root / "README.md").write_text(text + "x")
+            self.commit()
+            self.git("checkout", "-q", "main")
+            self.git("merge", "-q", "--no-ff", "--no-commit", "side")
+            (self.root / "src" / "a.v").write_text(text)
+            self.commit()
         with self.assertRaisesRegex(exam.ExamError, "src/a.v"):
             self.frozen(before_opening=True)
 
@@ -781,14 +886,17 @@ class Protection(unittest.TestCase):
             headers = {}
         pages = {"https://api.github.com/x": ([1], '<https://api.github.com/x?after=1>; rel="next"'),
                  "https://api.github.com/x?after=1": ([2], '<https://api.github.com/x>; rel="prev"'),
-                 "https://api.github.com/one": ({"id": 3}, "")}
+                 "https://api.github.com/one": ({"id": 3}, ""),
+                 "https://api.github.com/y": ({"runs": [4]}, '<https://api.github.com/y?page=2>; rel="next"'),
+                 "https://api.github.com/y?page=2": ({"runs": [5]}, "")}
         def urlopen(request, timeout):
             body, link = pages[request.full_url]
             reply = Reply(json.dumps(body).encode())
             reply.headers = {"Link": link}
             return reply
         with mock.patch.object(exam.urllib.request, "urlopen", urlopen):
-            self.assertEqual((exam.github("x"), exam.github("one")), ([1, 2], {"id": 3}))
+            self.assertEqual((exam.github("x"), exam.github("one"), exam.github("y", "runs")),
+                             ([1, 2], {"id": 3}, [4, 5]))
 
 
 class Delivery(unittest.TestCase):
@@ -831,9 +939,12 @@ class Delivery(unittest.TestCase):
             exam.check_delivery("o/r")
 
     def test_an_older_key_or_a_missing_tool_stops_the_seal(self):
-        self.secrets[exam.SECRET] = "old"
-        with self.assertRaisesRegex(exam.ExamError, "older key"):
-            exam.check_delivery("o/r")
+        for name in (exam.SECRET, exam.PROBE):
+            self.secrets = {name: "old"}
+            with self.subTest(name), self.assertRaisesRegex(exam.ExamError, "older key"):
+                exam.check_delivery("o/r")
+            self.assertEqual(self.secrets, {name: "old"})
+        self.secrets = {}
         with mock.patch.object(exam.shutil, "which", lambda name: None), \
                 self.assertRaisesRegex(exam.ExamError, "PATH"):
             exam.check_delivery("o/r")
@@ -882,8 +993,9 @@ class Traces(unittest.TestCase):
         deep = Path(base, ".claude", *["d" * 90] * 4)  # longer than the Windows path limit
         deep.mkdir(parents=True)
         (deep / "x.jsonl").write_text(content, encoding="utf-8")
+        Path(folder, "temporary").mkdir()
         with mock.patch.object(exam.Path, "home", lambda: Path(folder)), \
-                mock.patch.object(exam.tempfile, "gettempdir", lambda: folder + "/none"), \
+                mock.patch.object(exam.tempfile, "gettempdir", lambda: str(Path(folder, "temporary"))), \
                 contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()) as out:
             exam.check_traces(questions(required_behaviours=['"µ" ' + self.TEXT] * 3), since, **options)
         return out.getvalue()
@@ -902,14 +1014,19 @@ class Traces(unittest.TestCase):
             self.check(text, names=False)
 
     def test_an_unreadable_folder_is_not_a_pass(self):
-        real = os.walk
-        def walk(top, onerror):
-            onerror(PermissionError(13, "closed", str(top)))
-            return real(top)
-        with mock.patch.object(exam.os, "walk", walk):
-            with self.assertRaisesRegex(exam.ExamError, "changed files unreadable"):
-                self.check("nothing here")
-            self.check("nothing here", since=time.time() + 60)  # left there earlier by another program
+        real, later = os.walk, time.time() + 60
+        for folder, since, passes in ((".claude", 0, False), (".claude", later, False),
+                                      ("temporary", 0, False), ("temporary", later, True)):
+            def walk(top, onerror):
+                if Path(top).name == folder:
+                    onerror(PermissionError(13, "closed", str(top)))
+                return real(top)
+            with self.subTest(folder, since=since), mock.patch.object(exam.os, "walk", walk):
+                if passes:  # left there earlier by another program
+                    self.check("nothing here", since)
+                else:
+                    with self.assertRaisesRegex(exam.ExamError, "1 changed files unreadable"):
+                        self.check("nothing here", since)
 
     def test_an_unreadable_file_is_not_a_pass(self):
         with mock.patch.object(exam.time, "sleep", lambda _: None), \

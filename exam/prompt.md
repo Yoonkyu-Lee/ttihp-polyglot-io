@@ -9,7 +9,7 @@ min_response_ns is the shortest time the chip can promise between an input event
 Write exactly {count} different candidates for each of two groups:
 
 - "driven": the chip decides the timing. It generates the clock, the pulse widths or the bit cells itself, and at least one output has to toggle at {driven_min_toggle_mhz} MHz or faster.
-- "followed": the outside world decides the timing. The chip has to detect, sample or answer within a deadline set by an external signal, and at least one such deadline is {followed_max_response_ns} ns or shorter.
+- "followed": the outside world decides the timing. The chip has to answer external signals on an output, the answer depends on what it received, and at least one such deadline is {followed_max_response_ns} ns or shorter.
 
 {subject}
 
@@ -25,6 +25,6 @@ Every candidate must:
 - require that events or frames following each other at the shortest allowed spacing are all handled, and say how long that has to go on;
 - name the signals that have to be handled at the same time.
 
-Fill in fastest_response_between with the two pin events that the shortest deadline runs between, for example "last rising edge of input A to output B valid", and fastest_response_ns with the latest moment the specification allows. If the chip never has to answer an input, use null and write "none". shortest_pulse_ns is the shortest high or low time of any pin.
+Fill in fastest_response_between with the two pin events that the shortest deadline runs between, for example "last rising edge of input A to output B valid", and fastest_response_ns with the latest moment the specification allows. Only a "driven" protocol in which the chip never answers an input may use null and "none". shortest_pulse_ns is the shortest high or low time of any pin, so it cannot be longer than half a period of the fastest toggle.
 
 Vary the candidates within a group. Do not explain your choices.
