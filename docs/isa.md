@@ -185,6 +185,6 @@ So, without a filter, an external edge reaches a port output after 2 to 3 clocks
 
 ## Reset and loading
 
-`rst_n` low resets everything except the memories and registers. Hold it, and `ui7`, for at least 8 clocks, and keep `ui7` for 4 clocks after it. If `ui7` is 0 when reset ends, thread t starts at address 256t. The memories are undefined after power-up, so the first reset must have `ui7` = 1.
+`rst_n` low resets everything except the memories and registers. It passes two flip-flops: clock 0 starts one clock after the rising edge that first samples it high (one more if the first flip-flop resolves late), and a reset begins with the same delay. Hold it, and `ui7`, for at least 8 clocks, and keep `ui7` for 4 clocks after it. If `ui7` is 0 when reset ends, thread t starts at address 256t. The memories are undefined after power-up, so the first reset must have `ui7` = 1.
 
 If `ui7` is 1 when reset ends, the threads stay stopped and the chip loads: each rising edge of `ui1` shifts in `ui0`, msb first, 32 bits per word. Words 0-1023 go to program memory, words 1024-2047 to data memory (low 16 bits). Loading may stop after any word; word 2048 would be word 0 again. Hold `ui0` from 1 clock before to 2 clocks after the edge, and `ui1` high and low for at least 2 clocks each. Then reset again with `ui7` = 0. After reset all pins, including `ui0`, `ui1` and `ui7`, belong to the firmware.
