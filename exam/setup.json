@@ -6,14 +6,16 @@
     "inputs": 8,
     "outputs": 8,
     "bidirectional": 8,
-    "min_response_ns": 300,
-    "max_pin_toggle_mhz": 3,
+    "min_response_ns": 1200,
+    "max_pin_toggle_mhz": 2.5,
+    "min_pulse_ns": 200,
     "program_words": 1024,
     "data_bytes": 2048
   },
   "floors": {
     "driven_min_toggle_mhz": 0.25,
-    "followed_max_response_ns": 2000
+    "followed_max_response_ns": 4000
   },
-  "frozen": ["src", "info.yaml", "docs/isa.md", "fw/asm.py"]
+  "changeable": ["README.md", "docs/", "fw/", "test/", "exam/opened.json"],
+  "frozen": ["docs/isa.md", "fw/asm.py"]
 }

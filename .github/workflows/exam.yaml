@@ -2,7 +2,7 @@ name: exam
 
 on:
   push:
-    tags: [freeze]
+    tags: ["freeze*"] # a second exam uses freeze-2
 
 permissions: {}
 
@@ -24,7 +24,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           git merge-base --is-ancestor HEAD origin/main
-          python3 exam/exam.py check --repo "$GITHUB_REPOSITORY"
+          python3 exam/exam.py check --repo "$GITHUB_REPOSITORY" --tag "$GITHUB_REF_NAME"
 
   open:
     needs: check
@@ -32,7 +32,7 @@ jobs:
     # The key exists only in this environment, and every run waits for the owner's approval.
     environment: exam
     permissions:
-      contents: write # push the opened question to the exam-opened branch
+      contents: write # push the opened question to its own branch
     steps:
       - name: Checkout frozen commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -48,7 +48,7 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git switch -c exam-opened
+          git switch -c "opened-$GITHUB_REF_NAME"
           git add exam/opened.json
           git commit -m "Open the sealed exam"
-          git push origin exam-opened
+          git push origin "opened-$GITHUB_REF_NAME"

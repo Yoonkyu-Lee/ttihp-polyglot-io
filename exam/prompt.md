@@ -4,6 +4,8 @@ Chip limits (digital 3.3 V pins only, no analog):
 
 {limits}
 
+min_response_ns is the shortest time the chip can promise between an input event and the output change that depends on it. max_pin_toggle_mhz counts full cycles of one pin. min_pulse_ns is the shortest high or low time, in or out. program_words are 32-bit instructions shared by everything the chip does at once. data_bytes covers buffers, tables and working state together.
+
 Write exactly {count} different candidates for each of two groups:
 
 - "driven": the chip decides the timing. It generates the clock, the pulse widths or the bit cells itself, and at least one output has to toggle at {driven_min_toggle_mhz} MHz or faster.
@@ -19,6 +21,10 @@ Every candidate must:
 - list required behaviours and pass conditions that a checker can decide from pin waveforms alone, each with a number and a unit where one exists;
 - state the role the chip plays, the speed, and what is out of scope;
 - cite the original specification for every number. If you are not sure of a number, leave the behaviour out instead of guessing. Mark a value you chose yourself, such as a test pattern or a relaxed limit, with "(exam setting)";
-- be a real test: a fixed counter or a single shift register must not be enough.
+- be a real test: what the chip outputs or does next must depend on data that differs every time, whether received on the pins or preloaded, and a fixed counter or a single shift register must not be enough;
+- require that events or frames following each other at the shortest allowed spacing are all handled, and say how long that has to go on;
+- name the signals that have to be handled at the same time.
+
+Fill in fastest_response_between with the two pin events that the shortest deadline runs between, for example "last rising edge of input A to output B valid", and fastest_response_ns with the latest moment the specification allows. If the chip never has to answer an input, use null and write "none". shortest_pulse_ns is the shortest high or low time of any pin.
 
 Vary the candidates within a group. Do not explain your choices.
