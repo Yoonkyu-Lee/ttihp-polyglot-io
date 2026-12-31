@@ -2,18 +2,18 @@
   "repository_id": 1518753826,
   "owner_id": 241681100,
   "limits": {
-    "clock_mhz": null,
+    "clock_mhz": 60,
     "inputs": 8,
     "outputs": 8,
     "bidirectional": 8,
-    "min_response_ns": null,
-    "max_pin_toggle_mhz": null,
-    "program_words": null,
-    "data_bytes": null
+    "min_response_ns": 300,
+    "max_pin_toggle_mhz": 3,
+    "program_words": 1024,
+    "data_bytes": 2048
   },
   "floors": {
-    "driven_min_toggle_mhz": null,
-    "followed_max_response_ns": null
+    "driven_min_toggle_mhz": 0.25,
+    "followed_max_response_ns": 2000
   },
   "frozen": ["src", "info.yaml", "docs/isa.md", "fw/asm.py"]
 }
