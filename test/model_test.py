@@ -43,6 +43,16 @@ def wait(act=0, index=25, level=1, pin=8, cancel=None):
 
 
 class ResetTest(unittest.TestCase):
+    def test_no_rising_edge_when_strobe_spans_reset(self):
+        m = Model()
+        for _ in range(8):
+            m.step(131, 0, False)
+        through(m, 5, 131)
+        self.assertEqual(m.load_bits, 0)
+        for ui in (1, 1, 3, 3, 1):
+            m.step(ui)
+        self.assertEqual((m.load_bits, m.load_word), (1, 1))
+
     def test_serial_word_2048_replaces_program_zero(self):
         m = Model()
         through(m, 3, 128)

@@ -403,7 +403,13 @@ class Model:
 
     def step(self, ui=0, uio=0, rst_n=True):
         if not rst_n:
+            # Exact clocks applies across clock 0 too. A strobe already
+            # high during reset is not a rising edge on release.
+            previous = self.sync
             self.reset()
+            self.pins |= previous
+            self.level = previous
+            self.sync = ui | uio << 8
             return 255, 0, 0
         if self.loading is None:
             self.loading = bool(ui & 128)
