@@ -46,7 +46,7 @@ elif count >= f:     level = s; count = 0      # the new level is used in this s
 else:                count = count + 1
 ```
 
-Changing f keeps `count`.
+Changing f keeps `count`. A pulse shorter than f clocks is removed and one of f + 1 clocks or more passes; in between, or when a sample catches an edge late, it can go either way.
 
 ## Encoding
 
