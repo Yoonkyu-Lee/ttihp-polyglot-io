@@ -1,0 +1,203 @@
+"""Clock-by-clock, four-state Icarus comparison. Run from the repository or test/.
+
+python test/lockstep.py [--no-ports] [--seed 42] [--regs regs]
+python test/firmware.py --rtl --grade required [--quick]
+"""
+
+import argparse
+from collections import Counter
+from contextlib import contextmanager
+from itertools import chain
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+
+from model import Model
+from stimulus import CORE, PORT, Observed, core, directed, ports, reset, serial
+
+TEST = Path(__file__).resolve().parent
+ROOT = TEST.parent
+TMP = ROOT / ".tmp"
+
+
+class Mismatch(AssertionError):
+    pass
+
+
+def project():
+    text = (ROOT / "info.yaml").read_text(encoding="utf8")
+    top = re.search(r'(?m)^\s*top_module:\s*["\']?(\w+)', text).group(1)
+    files = text.split("source_files:", 1)[1].split("pinout:", 1)[0]
+    names = re.findall(r'(?m)^\s*-\s*["\']?([\w./-]+\.s?v)\b', files)
+    if not names or not re.search(rf"\b{top}\s+user_project\b", (TEST / "tb.v").read_text()):
+        raise ValueError("info.yaml sources or tb.v top instance missing")
+    return top, names
+
+
+@contextmanager
+def scratch():
+    TMP.mkdir(exist_ok=True)
+    with TemporaryDirectory(dir=TMP, prefix="lockstep-") as folder:
+        yield Path(folder)
+
+
+def invoke(args, cwd, timeout=180):
+    env = dict(os.environ, TMPDIR=str(cwd), TEMP=str(cwd), TMP=str(cwd))
+    process = subprocess.run(args, cwd=cwd, capture_output=True, text=True, errors="replace",
+                             timeout=timeout, env=env)
+    if process.returncode:
+        raise RuntimeError((process.stdout + process.stderr)[-1800:])
+    return process.stdout
+
+
+def compile_rtl(work, src=ROOT / "src", regs=None):
+    _, names = project()
+    image = work / "lockstep.vvp"
+    args = ["iverilog", "-g2012", "-DSIM", "-DFUNCTIONAL", "-DLOCKSTEP",
+            "-I", str(TEST), "-I", str(src), "-s", "tb", "-o", str(image)]
+    if regs:
+        if not re.fullmatch(r"[\w.]+", regs):
+            raise ValueError("expected a hierarchical 32 x 16 register memory name")
+        args.append("-DREGFILE=user_project." + regs)
+    invoke(args + [str(p) for p in sorted((TEST / "sram_model").glob("*.v"))]
+           + [str(src / name) for name in names] + [str(TEST / "tb.v")], work)
+    return image
+
+
+def describe(trace, index, program, data, load):
+    m = Model() if load else Model(program, data)
+    for i in range(index):
+        at = 6*i
+        m.step(trace[at+1], trace[at+2], trace[at])
+    rst, ui, uio, uo, oe, out = trace[6*index:6*index+6]
+    t = (m.now-3) & 3
+    pc = m.pc[t]
+    word = m.program[pc]
+    op = "-" if not rst or m.loading or m._warmup or word is None else f"{word:08x}"
+    return (f"clock={m.now} record={index} t={t} pc={pc} insn={op} "
+            f"ui={ui:02x} uio={uio:02x} flags={m.ports[t].flags:02x} "
+            f"model uo={uo:08b} oe={oe:08b} out={out:08b}")
+
+
+def check_words(path, expected, width, context):
+    lines = [s for s in path.read_text().splitlines() if s and not s.startswith("//")]
+    if len(lines) != len(expected):
+        raise RuntimeError(f"{path.name}: expected {len(expected)} words, got {len(lines)}")
+    for i, (bits, v) in enumerate(zip(lines, expected)):
+        if len(bits) != width:
+            raise RuntimeError(f"{path.name}: wrong word width")
+        want = f"{v & ((1 << width)-1):0{width}b}"
+        if bits == want:
+            continue
+        # Only the reference's unknown bits are don't-cares. A DUT X on a
+        # known bit is an error, including when the reference bit is zero.
+        if any(x != y and not (v >> (2*width-1-k) & 1)
+               for k, (x, y) in enumerate(zip(bits, want))):
+            raise Mismatch(f"{context} final {path.name}[{i}] model={want} RTL={bits}")
+
+
+class Trace:
+    def __init__(self, program, data, load=False, observe=False):
+        self.program, self.data, self.load = program, data, load
+        self.records = bytearray()
+        cls = Observed if observe else Model
+        self.model = cls([], []) if load else cls(program, data)
+        if load:
+            # Make wrap observable: only word 2048 supplies the first instruction.
+            for values in serial(chain([program[0] ^ 1], program[1:], data, [program[0]])):
+                self.step(*values)
+            if observe and self.model.load_address == 1 and self.model.program[0] == program[0]:
+                self.model.hits["loader_wrap"] += 1
+        for values in reset():
+            self.step(*values)
+
+    def step(self, ui, uio, rst=True):
+        uo, out, oe = self.model.step(ui, uio, rst)
+        self.records.extend((rst, ui, uio, uo, oe, out & oe))
+        return uo, out, oe
+
+    def compare(self, image, context, regs=None):
+        cycles = len(self.records)//6
+        with scratch() as work:
+            args = ["vvp", str(image), f"+cycles={cycles}"]
+            if self.load:
+                args.append("+serial")
+            else:
+                for name, words in (("program", self.program), ("data", self.data)):
+                    (work / (name+".hex")).write_text("".join(f"{x:x}\n" for x in words))
+            (work / "trace.bin").write_bytes(self.records)
+            log = invoke(args, work)
+            fail = re.search(r"MISMATCH (\d+) (.*)", log)
+            if fail:
+                details = describe(self.records, int(fail[1]), self.program, self.data, self.load)
+                raise Mismatch(f"{context} {details} RTL {fail[2]}")
+            # The extra drain edge compares the last record. Each eight-edge
+            # reset interval omits seven rising edges while the DUT settles.
+            checked = cycles + 1 - (14 if self.load else 7)
+            if f"COMPLETE {cycles} {checked}" not in log.splitlines() or "ERROR:" in log:
+                raise RuntimeError(f"{context} incomplete RTL run: {log[-500:]}")
+            check_words(work / "result.mem", self.model.data, 16, context)
+            if self.load:
+                check_words(work / "result.prog", self.program, 32, context)
+            if regs:
+                check_words(work / "result.regs", sum(self.model.regs, []), 16, context)
+        return checked
+
+
+def reference(case):
+    trace = Trace(case.program, case.data, case.serial, observe=True)
+    for ui, uio in case.inputs:
+        trace.step(ui, uio)
+    if case.serial and trace.model.program != case.program:
+        raise RuntimeError("reference loader did not reproduce the program")
+    return trace
+
+
+def cases(seeds, no_ports=False, include_serial=True):
+    for seed in seeds:
+        yield seed, core(seed)
+        if not no_ports:
+            yield seed, ports(seed)
+    if not no_ports:
+        for case in directed():
+            yield seeds[0], case
+    if include_serial:
+        yield seeds[0], core(seeds[0], load=True)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--seed", type=int, action="append")
+    parser.add_argument("--no-ports", action="store_true")
+    parser.add_argument("--regs", help="flat register memory below the project instance")
+    parser.add_argument("--sources", action="store_true", help=argparse.SUPPRESS)
+    args = parser.parse_args(argv)
+    if args.sources:
+        print(*project()[1])
+        return 0
+    hits, total, count = Counter(), 0, 0
+    with scratch() as work:
+        image = compile_rtl(work, regs=args.regs)
+        for seed, case in cases(args.seed or [1, 41, 137, 631], args.no_ports):
+            trace = reference(case)
+            label = f"seed={seed} case={case.name}"
+            clocks = trace.compare(image, label, args.regs)
+            hits.update(trace.model.hits)
+            count += 1
+            total += clocks
+            print(f"PASS {label} clocks={clocks}", flush=True)
+    required = CORE if args.no_ports else CORE | PORT
+    missing = sorted(k for k in required if not hits[k])
+    print("coverage", " ".join(f"{k}={hits[k]}" for k in sorted(required)))
+    print(f"cases={count} clocks={total} registers={args.regs or 'not probed'} zero={missing}")
+    return int(bool(missing) or not count or not total)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (Mismatch, RuntimeError, OSError, subprocess.TimeoutExpired) as error:
+        sys.exit(f"FAIL {error}")

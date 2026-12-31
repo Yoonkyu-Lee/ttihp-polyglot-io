@@ -335,8 +335,8 @@ class SweepTest(unittest.TestCase):
         row = run_scene(uart, c, two_bytes)
         self.assertEqual((row["status"], row["worst_ps"]["rx_start_to_tx_start"]),
                          ("PASS", 10127167))
-        cases = [(False, "peer", [], {}), (True, "", [], {"delay": 77}),
-                 (True, "timing", [], {"delay": 88})] + [(True, "", [], {"delay": 3})]*37
+        cases = [(False, "peer", [], {}, 0), (True, "", [], {"delay": 77}, 0),
+                 (True, "timing", [], {"delay": 88}, 0)] + [(True, "", [], {"delay": 3}, 0)]*37
         with patch.object(fw, "run_trial", side_effect=cases):
             row = run_scene(uart, c, idle)
         self.assertEqual((row["failed_trials"], row["executed_trials"], row["reason"]), (2, 39, "peer"))

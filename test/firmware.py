@@ -6,7 +6,7 @@ the first synchronizer flop's optional late capture is injected here.
 
 import argparse
 from concurrent.futures import ProcessPoolExecutor
-from contextlib import nullcontext
+from contextlib import ExitStack
 from dataclasses import replace
 from itertools import repeat
 import json
@@ -132,8 +132,9 @@ def driver(outputs, index):
 
 
 class Board:
-    def __init__(self, mod, c, model):
+    def __init__(self, mod, c, model, trace=None):
         self.model = model
+        self.step = trace.step if trace else model.step
         self.sim = i2c.bus(c) if mod is i2c else Sim(c.seed)
         self.rng = Random(c.seed)
         self.captures = {}
@@ -171,7 +172,7 @@ class Board:
 
     def run(self, end):
         # Batch only between board events. Every chip clock still executes.
-        s, step = self.sim, self.model.step
+        s, step = self.sim, self.step
         n, stop = 0, ceiling(end)
         outputs = self.outputs
         while n < stop:
@@ -204,14 +205,14 @@ def horizon(mod, c):
     return periods * SECOND // (c.khz * 1000) + (c.stretch[2] if c.stretch else 0) + c.phase + c.phase_span
 
 
-def capture(mod, c, program, data):
-    model = Model(program, data)
-    boot = Board(mod, c, model)
+def capture(mod, c, program, data, trace=None):
+    model = trace.model if trace else Model(program, data)
+    boot = Board(mod, c, model, trace)
     for pin, v in idle(mod, c).items():
         if pin not in boot.sim.pulls:
             boot.sim.drive("peer", pin, v)
     boot.run(tick(READY))
-    board = Board(mod, c, model)
+    board = Board(mod, c, model, trace)
     mod.peer(board.sim, c)
     return board.run(horizon(mod, c))
 
@@ -298,14 +299,19 @@ def scenes():
             yield mod, c
 
 
-def run_trial(c, program, data):
+def run_trial(c, program, data, rtl=None):
     mod = MODULE[type(c)]
     try:
-        wave = capture(mod, c, program, data)
+        trace = None
+        if rtl:
+            from lockstep import Trace
+            trace = Trace(program, data)
+        wave = capture(mod, c, program, data, trace)
+        clocks = trace.compare(rtl, f"seed={c.seed} phase={c.phase} {c.name}") if rtl else 0
         reasons, missing = judge(mod, c, wave)
-        return True, " / ".join(reasons), missing, responses(mod, c, wave)
+        return True, " / ".join(reasons), missing, responses(mod, c, wave), clocks
     except (Exception, SystemExit) as exc:
-        return False, f"{type(exc).__name__}: {exc}".replace(str(ROOT), "."), [], {}
+        return False, f"{type(exc).__name__}: {exc}".replace(str(ROOT), "."), [], {}, 0
 
 
 def maxima(worst, measurements):
@@ -313,13 +319,13 @@ def maxima(worst, measurements):
         worst[key] = max(value, worst.get(key, 0))
 
 
-def run_scene(mod, c, build=assemble, *, quick=False, pool=None, variant=None):
+def run_scene(mod, c, build=assemble, *, quick=False, pool=None, variant=None, rtl=None):
     role, defines = settings(mod, c)
     cases = list(trials(mod, c, quick))
     row = dict(name=c.name, grade=c.grade, role=role, defines=defines, status="FAIL",
                reason="", executed=False, words=None, worst_ps={}, unmeasured=[],
                silicon_only=sorted(exercised(mod, c) & SILICON), first_failure=None,
-               trials=len(cases), failed_trials=0, executed_trials=0)
+               trials=len(cases), failed_trials=0, executed_trials=0, rtl_clocks=0)
     try:
         if mod is uart and (c.bits != 8 or c.stop not in (1, 2)):
             raise ValueError("UART firmware contract only supports eight data bits and 1 or 2 stops")
@@ -329,9 +335,10 @@ def run_scene(mod, c, build=assemble, *, quick=False, pool=None, variant=None):
         row["words"] = size(program, data)
         # Ordered map makes the first counterexample independent of worker speed.
         dispatch = pool.map if pool else map
-        results = dispatch(run_trial, cases, repeat(program), repeat(data))
+        results = dispatch(run_trial, cases, repeat(program), repeat(data), repeat(rtl))
         missing = set()
-        for case, (executed, reason, absent, times) in zip(cases, results, strict=True):
+        for case, (executed, reason, absent, times, clocks) in zip(cases, results, strict=True):
+            row["rtl_clocks"] += clocks
             row["executed_trials"] += executed
             maxima(row["worst_ps"], times)
             missing.update(absent)
@@ -367,6 +374,7 @@ def summarize(rows, required, quick=False):
                 trials=sum(r["trials"] for r in rows),
                 executed_trials=sum(r["executed_trials"] for r in rows),
                 failed_trials=sum(r["failed_trials"] for r in rows),
+                rtl_clocks=sum(r["rtl_clocks"] for r in rows),
                 failed=sum(r["status"] == "FAIL" for r in rows),
                 missing_required=sorted(set(required) - completed))
 
@@ -377,6 +385,7 @@ def main(argv=None):
     parser.add_argument("--grade", choices=(REQUIRED, RECOMMENDED, LIMIT, OPTIONAL))
     parser.add_argument("--json", action="store_true")
     parser.add_argument("--variant", choices=("port",), help="prefer the role's _port.s when present")
+    parser.add_argument("--rtl", action="store_true", help="also replay every sampled clock in Icarus")
     parser.add_argument("--quick", action="store_true", help="one original phase and seed per scene")
     parser.add_argument("--jobs", type=int, help="worker processes (1 for serial execution)")
     args = parser.parse_args(argv)
@@ -387,13 +396,18 @@ def main(argv=None):
     rows = []
     if not args.json:
         print("한 위상" if args.quick else "위상 훑기", flush=True)
-    with (ProcessPoolExecutor(jobs) if jobs > 1 else nullcontext()) as pool:
+    with ExitStack() as stack:
+        rtl = None
+        if args.rtl:
+            from lockstep import compile_rtl, scratch
+            rtl = compile_rtl(stack.enter_context(scratch()))
+        pool = stack.enter_context(ProcessPoolExecutor(jobs)) if jobs > 1 else None
         for mod, c in scenes():
             if c.grade == REQUIRED:
                 required.add(c.name)
             if args.grade and c.grade != args.grade or args.prefix and not c.name.startswith(tuple(args.prefix)):
                 continue
-            row = run_scene(mod, c, quick=args.quick, pool=pool, variant=args.variant)
+            row = run_scene(mod, c, quick=args.quick, pool=pool, variant=args.variant, rtl=rtl)
             rows.append(row)
             if not args.json:
                 first = row["first_failure"]
@@ -407,10 +421,13 @@ def main(argv=None):
         for name, role in report["roles"].items():
             print(name, "max non-padding words", role["max_words"], "worst ps", role["worst_ps"])
         print("executed", report["executed"], "failed", report["failed"])
+        if args.rtl:
+            print("RTL clocks compared", report["rtl_clocks"])
         print("trials", report["executed_trials"], "of", report["trials"], "failed", report["failed_trials"])
         print(SILICON_LABEL, report["silicon_count"], *report["silicon_only"])
         print("missing required", len(report["missing_required"]), *report["missing_required"])
-    return int(not report["executed"] or bool(report["failed"] or report["missing_required"]))
+    return int(not report["executed"] or bool(report["failed"] or report["missing_required"])
+               or args.rtl and not report["rtl_clocks"])
 
 
 if __name__ == "__main__":
