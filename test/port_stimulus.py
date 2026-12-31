@@ -1,0 +1,166 @@
+"""Constrained sequences for the ISA port state machines and same-clock rules."""
+
+from random import Random
+
+from stimulus import (CLEAR, FLAGS, GET, IDLE, RESET_TX, STAMP, Case, cfg,
+                      log_word, mov, out, put, sched, wait)
+
+
+def parallel(name, streams, pads, restart_at=None):
+    program = IDLE.copy()
+    for t, code in enumerate(streams):
+        assert len(code) < 256
+        program[256*t:256*t+len(code)] = code
+    return Case(name, program, [0]*1024, pads, restart=restart_at is not None,
+                restart_at=restart_at)
+
+
+def port_races(seed):
+    rng = Random(seed ^ 0xbee)
+    streams = []
+    for t in range(4):
+        pin = (8 if t < 2 else 16) + t
+        code = [mov(7, 0), FLAGS, log_word(7, 0, 256*t), STAMP, log_word(7, 0, 256*t+1),
+                wait(4, pin), cfg(6, pin << 7), put(16, rng.getrandbits(16)),
+                FLAGS, log_word(7, 0, 256*t+2), sched(600, 0), FLAGS, log_word(7, 0, 256*t+3),
+                cfg(4, 0x8000), cfg(7, 3), sched(0, 3), FLAGS, log_word(7, 0, 256*t+27)]
+        # At P=4, the second bit lands nine clocks after SCHED. Make it
+        # different from the first bit so masking it on a UO is observable.
+        actions = [0, 1, 2, 2] * 2
+        rng.shuffle(actions)
+        high = False
+        for j, value in enumerate(actions):
+            now = 3+t+4*len(code)
+            bits = 1 if value == 1 else 2
+            if value == 2:
+                high = not high
+                bits = 1 if high else 2
+            code += [sched(now+9, value) | rng.randrange(4) << 24,
+                     put(3, bits | rng.getrandbits(13) << 3), FLAGS, log_word(7, 0, 256*t+4+j),
+                     FLAGS, log_word(7, 0, 256*t+12+j)]
+        for j, reset in enumerate((RESET_TX, cfg(4, 0x8000), cfg(7, 3), cfg(6, pin << 7))):
+            # Hold a driven HIGH before resetting on a due release.
+            code += [sched(0, 1)]
+            now = 3+t+4*len(code)
+            code += [sched(now+4, 2), reset, FLAGS, log_word(7, 0, 256*t+20+j)]
+        # A register deadline differs from all unused immediate bits.
+        for j, value in enumerate((0, 1, 2)):
+            now = 3+t+4*len(code)
+            code += [mov(2, now+7), 0xa0120000 | value << 22 | rng.randrange(0x1000, 0x7000),
+                     FLAGS, log_word(7, 0, 256*t+24+j)]
+        # At P=1 the scheduled LOW hides bit 1 for exactly one clock.
+        # Bit 2 must still appear on the very next clock.
+        code.append(cfg(7, 0))
+        now = 3+t+4*len(code)
+        code += [sched(now+6, 0), put(3, 7), FLAGS, log_word(7, 0, 256*t+28)]
+        streams.append(code)
+    return parallel("races", streams, [(0, 0)]*460)
+
+
+def gated(seed):
+    rng = Random(seed ^ 0x0ed)
+    streams, pads = [], [(0, 0)]*512
+    for t in range(4):
+        pin, gate, clock = 8+t, 1 << (4+t), 1 << t
+        code = [mov(7, 0)]
+        for j in range(5):
+            start = 3+t+4*len(code)
+            ctl = pin << 7 | 64 | (4+t)
+            # Write CTL while closed, open, ask without a word, close
+            # again with no back edge. CLEAR alone must not revive owed.
+            code += [cfg(6, ctl), FLAGS, cfg(4, 0xa800 | t << 6), log_word(7, 0, 256*t+4*j),
+                     FLAGS, log_word(7, 0, 256*t+4*j+1), CLEAR, put(2, rng.randrange(4)),
+                     FLAGS, log_word(7, 0, 256*t+4*j+2), FLAGS, log_word(7, 0, 256*t+4*j+3),
+                     RESET_TX, cfg(6, pin << 7)]
+            for d in range(-1, 54):
+                mask = gate if d < 10 or 16 <= d < 22 else 0
+                if 13 <= d < 38 or 40 <= d < 42:
+                    mask |= clock
+                n = start+d-1
+                pads[n] = (pads[n][0] | mask, 0)
+        streams.append(code)
+    return parallel("gated", streams, pads)
+
+
+def rx_config(seed):
+    rng = Random(seed ^ 0xc09)
+    streams, pads = [], [(0, 0)]*900
+    for t in range(4):
+        code = [mov(7, 0)]
+        args = list(range(9))*2
+        rng.shuffle(args)
+        for j, arg in enumerate(args):
+            start = 3+t+4*len(code)
+            # A full one-bit word and nonzero STAMP exist before each CFG.
+            # Unknown extra resets are visible in RXF even without a GET.
+            code += [cfg(6, (8+t) << 7), cfg(5, 0xa800 | t << 6 | (4+t)),
+                     cfg(arg, 0), FLAGS, log_word(7, 0, 256*t+2*j),
+                     STAMP, log_word(7, 0, 256*t+2*j+1)]
+            n = start+5
+            pads[n] = (pads[n][0] | 17 << t, 0)
+        start = 3+t+4*len(code)
+        code += [cfg(6, 0x60 | (4+t)), cfg(5, 0xa800 | t << 6),
+                 FLAGS, log_word(7, 0, 256*t+36), STAMP, log_word(7, 0, 256*t+37)]
+        pads[start+5] = (pads[start+5][0] | 1 << t, 0)
+        streams.append(code)
+    return parallel("rx_config", streams, pads)
+
+
+def port_restart(seed):
+    rng = Random(seed ^ 0xba5e)
+    streams = []
+    for t in range(4):
+        pin = 8+t
+        # Data memory survives reset. First entry arms both sides. Only the
+        # second entry reads flags, probes the old pin and uses default periods.
+        base = 256*t
+        code = [mov(7, 0), 0x35c00000 | (base+100), 0x72840000 | (base+14),
+                mov(3, 1), log_word(7, 3, base+100), cfg(6, 0x1000 | pin << 7),
+                cfg(4, 0x8000), cfg(5, 0x8801), cfg(7, 511+t), cfg(8, 8191+t),
+                put(16, 1), put(7, 0), sched(500, 2), IDLE[base+13],
+                FLAGS, log_word(7, 0, base), STAMP, log_word(7, 0, base+1),
+                wait(4, pin), put(3, 0), FLAGS, log_word(7, 0, base+2),
+                cfg(4, 0x8000), put(2, 0), cfg(6, 0x1000 | pin << 7), cfg(5, 0x8801),
+                put(3, 2), FLAGS, log_word(7, 0, base+3), FLAGS, log_word(7, 0, base+4)]
+        streams.append(code)
+    pads = [(3 if 13 <= n < 18 or n >= 68 else 0, 0) for n in range(160)]
+    return parallel("port_restart", streams, pads, rng.randint(95, 138))
+
+
+def long_periods(seed):
+    rng = Random(seed ^ 0x4096)
+    periods = [256, 4095, 4096, rng.randint(4097, 5200)]
+    rng.shuffle(periods)
+    length = 2*max(periods)+100
+    streams = []
+    pads = [(0, 0)]*length
+    for t, period in enumerate(periods):
+        code = [mov(7, 0), cfg(6, 0x1000 | (8+t) << 7), cfg(7, period), cfg(8, period),
+                cfg(4, 0x8000), cfg(5, 0x8800 | t << 6 | (4+t)), put(2, 1), GET,
+                log_word(7, 0, t), 0x50000002, log_word(7, 0, 4+t), STAMP, log_word(7, 0, 8+t)]
+        streams.append(code)
+        start = 33+t
+        # Just one sample has the data bit set. Advancing the sample or
+        # truncating the period changes the received word or GET completion.
+        for n in range(start-1, length):
+            bit = int(n == start + period//2 + period+1)
+            pads[n] = (pads[n][0] | (1 | bit << 4) << t, 0)
+    return parallel("periods", streams, pads)
+
+
+def words(seed):
+    rng = Random(seed ^ 0xf00)
+    streams = []
+    for t in range(4):
+        mode = 0x4000 if t % 2 else 0
+        # One rising edge every four clocks. The first word uses both
+        # extreme bit positions. A second word catches stale partial data.
+        code = [mov(7, 0), cfg(6, 0xf000 | (8+t) << 7),
+                cfg(4, 0xa800 | mode), cfg(5, 0xa801 | mode),
+                mov(3, 0x8001 | rng.randrange(32768)), 0xa3d90000,
+                GET | 5 << 25, log_word(7, 5, t), STAMP, log_word(7, 0, t+4),
+                GET, log_word(7, 0, t+8), FLAGS, log_word(7, 0, t+12)]
+        streams.append(code)
+    pads = [(int(n >= 28 and n < 156 and n % 4 == 0) |
+             (2 if n in (28, 32, 88, 96, 132) else 0), 0) for n in range(200)]
+    return parallel("words", streams, pads)

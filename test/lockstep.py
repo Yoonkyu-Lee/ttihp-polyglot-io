@@ -16,6 +16,7 @@ import sys
 from tempfile import TemporaryDirectory
 
 from model import Model
+from port_stimulus import gated, long_periods, port_races, port_restart, rx_config, words
 from stimulus import (BOUNDARIES, CORE, PORT, Observed, ResetSync, controls, core, deadlines,
                       directed, filters, flow, interleaved, links, masks, mixed, pin_conditions, ports,
                       reset, resize_filter, serial, straight)
@@ -193,12 +194,16 @@ def reference(case):
 
 
 def cases(seeds, no_ports=False, include_serial=True):
-    for seed in seeds:
+    for i, seed in enumerate(seeds):
         yield seed, core(seed)
         yield seed, mixed(seed)
         yield seed, interleaved(seed)
         if not no_ports:
             yield seed, ports(seed)
+            for generate in (port_races, gated, rx_config, port_restart, words):
+                yield seed, generate(seed)
+            if i % 8 == 0:
+                yield seed, long_periods(seed)
     yield seeds[0], core(seeds[0], restart=True)
     for generate in (flow, straight, links, deadlines, controls, pin_conditions, masks,
                      filters, resize_filter):

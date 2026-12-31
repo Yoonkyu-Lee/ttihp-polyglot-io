@@ -8,6 +8,7 @@ import firmware
 import mutations
 from lockstep import (Mismatch, Trace, cases, check_words, compile_rtl, project, reference,
                       retired_by_thread, scratch)
+from port_stimulus import gated, long_periods, port_races, port_restart, rx_config, words
 from stimulus import (BOUNDARIES, COND, CORE, IDLE, PORT, controls, core, directed, filters,
                       interleaved, mixed, pin_conditions, resize_filter, straight, wait)
 
@@ -113,11 +114,64 @@ class StimulusTest(unittest.TestCase):
             mutations.validate([f for f in faults if not f.name.startswith("time.")], True)
         with self.assertRaisesRegex(ValueError, "duplicate"):
             mutations.validate(faults + faults[:1], True)
+        all_faults = faults + mutations.port_faults()
+        mutations.validate(all_faults, False)
+        for rule in ("reset_due", "tx_closed", "rx_false"):
+            with self.assertRaisesRegex(ValueError, rule):
+                mutations.validate([f for f in all_faults if f.name != rule], False)
         with scratch() as directory:
             f = faults[0]
             (directory / f.file).write_text(f.before*2)
             with self.assertRaisesRegex(ValueError, "exactly one"):
                 f.edit(directory)
+
+    def test_port_priorities_drive_observable_events(self):
+        for seed in (1, 17, 2001):
+            m = reference(port_races(seed)).model
+            self.assertEqual(m.hits["schedule.next_bit"], 4)
+            for t in range(4):
+                self.assertEqual(m.data[256*t+2:256*t+4], [4, 4])
+            for event in ("release.reset", "release.uio", "release.uo_high", "release.uo_low"):
+                self.assertGreaterEqual(m.hits[event], 4)
+            m = reference(gated(seed)).model
+            self.assertEqual(m.hits["gate.closed_flags"], 20)
+            self.assertEqual(m.hits["gate.after_owed"], 20)
+            for t in range(4):
+                # No ABT after CTL. After CLEAR and PUT the word stays
+                # buffered (BUSY and !TXE) until a fresh edge.
+                self.assertEqual(m.data[256*t:256*t+20], [4, 0x24, 0x80, 0x80]*5)
+
+    def test_port_cfg_scope_and_second_boot(self):
+        case = rx_config(17)
+        m = reference(case).model
+        for i in range(9):
+            # The next block starts with CTL. Six of nine words preserve
+            # RXF, adding 6 * 2 passes * 4 threads to the eight probes.
+            self.assertEqual(m.hits[f"full_cfg.{i}"], 8 + (48 if i == 6 else 0))
+        for t in range(4):
+            for j in range(18):
+                arg = case.program[256*t+3+7*j] >> 22 & 15
+                flags = 4 if arg in (5, 6, 8) else 12
+                self.assertEqual(m.data[256*t+2*j:256*t+2*j+2], [flags, 13+t+28*j])
+        case = port_restart(17)
+        m = reference(case).model
+        self.assertEqual(m.hits["port.restart"], 1)
+        for t in range(4):
+            self.assertEqual(m.data[256*t:256*t+3], [4, 0, 4])
+            self.assertEqual(m.data[256*t+4], 12)
+        case.restart = False
+        self.assertFalse(reference(case).model.hits["port.restarted_flags"])
+
+    def test_period_width_and_word_boundaries_are_observed(self):
+        m = reference(long_periods(42)).model
+        self.assertEqual(m.data[:4], [2]*4)
+        self.assertEqual(m.data[8:12], [33, 34, 35, 36])
+        for side in ("tx", "rx"):
+            self.assertEqual(m.hits[f"{side}.4096"], 2)
+            self.assertEqual(m.hits[f"{side}.256"], 4)
+        m = reference(words(42)).model
+        self.assertEqual(m.data[:4], [0x8003, 0xc001]*2)
+        self.assertEqual(m.data[8:12], [0x402, 0x4020]*2)
 
     def test_core_only_random_seed_and_coverage(self):
         case = core(41)

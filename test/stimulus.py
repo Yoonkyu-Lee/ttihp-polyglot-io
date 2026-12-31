@@ -29,7 +29,14 @@ put_load put_edge put_delayed get_empty_sample get_full_sample
 close_put close_sched replace_due reset_shift reset_due reset_sample
 reset_close ctl_close clear_ovf clear_udf clear_abt
 closed_reset off_close close_put_full clear_reset_tx clear_reset_rx
+disabled.PUT disabled.SCHED reserved.SCHED flags.PUT flags.SCHED
+release.uio release.uo release.reset release.uo_low release.uo_high
+gate.owed gate.after_owed gate.ctl_closed gate.closed_flags
+schedule.next_bit
+port.restart port.restarted_flags tx.word16 rx.word16
+tx.256 tx.4096 rx.256 rx.4096
 """.split())
+PORT.update(f"full_cfg.{i}" for i in range(9))
 
 
 def serial(words):
@@ -627,6 +634,14 @@ class Observed(Model):
         super().__init__(program, data)
 
     def reset(self):
+        if any(p.tx and p.rx and p.tper and p.rper and p.full and p.scheduled
+               for p in getattr(self, "ports", ())):
+            self.hits["port.restart"] += 1
+        self._disabled = [None]*4
+        self._closed_ctl = [False]*4
+        self._owed_closed = set()
+        self._last_override = {}
+        self.wrapped.clear()
         self._last_reject = [None]*16
         self._cancel_written = [False]*4
         self._linear = [0]*4
@@ -635,6 +650,11 @@ class Observed(Model):
 
     def _config(self, t, arg, value):
         h = self.hits
+        if arg in (4, 6, 7):
+            self._closed_ctl[t] = (arg == 6 and value & 64 and
+                                   (self.pins >> (value & 31) & 1) != (value >> 5 & 1))
+            if self._closed_ctl[t]:
+                h["gate.ctl_closed"] += 1
         if arg == 3:
             self._cancel_written[t] = True
         elif arg == 2:
@@ -789,6 +809,15 @@ class Observed(Model):
             self.store = self.now, addr
         elif op == 5 and w & 7 < 6:
             name = SOURCES[w & 7]
+            if name == "FLAGS":
+                if self._closed_ctl[t]:
+                    self.hits["gate.closed_flags"] += 1
+                    self._closed_ctl[t] = False
+                if self._disabled[t]:
+                    self.hits["flags."+self._disabled[t]] += 1
+                    self._disabled[t] = None
+                if self.hits["port.restart"] and p.tx == p.rx == p.ctl == p.tper == p.rper == 0:
+                    self.hits["port.restarted_flags"] += 1
         elif op == 6 and w & 3 < 3:
             name = ("UIO", "OUT", "REL")[w & 3]
         elif op == 7 and rd < 7:
@@ -806,12 +835,21 @@ class Observed(Model):
                     self.hits["cancel_ready"] += 1
                 name = "cancel"
         elif op == 10:
+            self._disabled[t] = None
             if sub == 0:
                 name = CFG[arg] if arg < 9 else "reserved"
                 if arg < 9:
                     self.hits[f"{name}.{MODES[bool(w & 0x40000)]}"] += 1
+                    if p.rxf:
+                        self.hits[f"full_cfg.{arg}"] += 1
             else:
                 name = ("", "PUT", "SCHED", "CLR" if arg & 1 else "GET")[sub]
+                if name in ("PUT", "SCHED") and not p.tx & 0x8000 and not p.abt:
+                    self.hits["disabled."+name] += 1
+                    self._disabled[t] = name
+                if name == "SCHED" and arg & 3 == 3:
+                    self.hits["reserved.SCHED"] += 1
+                    name = "reserved"
             if p.abt and name in ("PUT", "SCHED"):
                 self.hits["abort_" + name.lower()] += 1
             self.command = (self.now, p, name, arg, p.rxf)
@@ -857,6 +895,9 @@ class Observed(Model):
         clearing = name == "CLR" and arg & 8
         if closing:
             h["gate_close"] += 1
+            if p.owed and not reset & 2:
+                self._owed_closed.add(id(p))
+                h["gate.owed"] += 1
             if p.count or p.receiving:
                 h["rx_gate_abort"] += 1
             if not p.tx & 0x8000:
@@ -876,6 +917,9 @@ class Observed(Model):
             h["gate_reopen"] += 1
         elif not opened and name == "PUT" and not p.abt:
             h["closed_put"] += 1
+        if opened and id(p) in self._owed_closed and name == "PUT" and not p.abt:
+            self._owed_closed.remove(id(p))
+            h["gate.after_owed"] += 1
         for side, config in (("tx", p.tx), ("rx", p.rx)):
             if not opened or not config & 0x8000:
                 continue
@@ -893,12 +937,21 @@ class Observed(Model):
                 if due:
                     if reset & 2:
                         h["reset_due"] += 1
+                        if (p.value == 2 and 8 <= p.output < 16 and self.owners[p.output] is p
+                                and self.uio_oe >> (p.output-8) & 1):
+                            h["release.reset"] += 1
                     else:
                         h[("schedule_low", "schedule_high", "schedule_release")[p.value]] += 1
                         if name == "SCHED":
                             h["replace_due"] += 1
                         if load or shift:
                             h["schedule_over_shift"] += 1
+                            self._last_override[id(p)] = self.now
+                        if shift and p.value == 2 and 8 <= p.output < 24 and self.owners[p.output] is p:
+                            h["release.uio" if p.output < 16 else "release.uo"] += 1
+                            if p.output >= 16:
+                                high = pins >> p.output & 1
+                                h["release.uo_high" if high else "release.uo_low"] += 1
                         if id(p) in self.wrapped:
                             h["schedule_wrap"] += 1
                             self.wrapped.remove(id(p))
@@ -917,6 +970,8 @@ class Observed(Model):
                         h["put_edge"] += 1
                 if load:
                     h["tx_load"] += 1
+                    if p.length == 16:
+                        h["tx.word16"] += 1
                     if (self.command and self.command[0] == self.now-1 and
                             self.command[1] is p and self.command[2] == "PUT"):
                         h["put_delayed"] += 1
@@ -930,6 +985,12 @@ class Observed(Model):
                         h["owed_expired"] += 1
                 if shift:
                     h["tx_shift"] += 1
+                    if not due and self._last_override.get(id(p)) == (self.now-1) & 65535:
+                        h["schedule.next_bit"] += 1
+                    if not external:
+                        for boundary in (256, 4096):
+                            if p.tper >= boundary:
+                                h[f"tx.{boundary}"] += 1
                 if ask and not p.full and external:
                     h["tx_empty"] += 1
                     if clearing:
@@ -951,6 +1012,12 @@ class Observed(Model):
                 h["rx_sample"] += 1
                 if p.count == p.ctl >> 12:
                     h["rx_complete"] += 1
+                    if p.count == 15:
+                        h["rx.word16"] += 1
+                    if not external and p.count:
+                        for boundary in (256, 4096):
+                            if p.rper >= boundary:
+                                h[f"rx.{boundary}"] += 1
                     if name == "GET":
                         h["get_full_sample" if full else "get_empty_sample"] += 1
                     elif full:

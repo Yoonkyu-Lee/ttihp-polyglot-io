@@ -32,9 +32,14 @@ class Fault:
     def edit(self, directory):
         src = directory / self.file
         text = src.read_text(encoding="utf8")
-        if not self.before or self.before == self.after or text.count(self.before) != 1:
+        before, after = self.before, self.after
+        # The port revision applies OD to the arbitrated drive/level buses.
+        if self.name in ("open_drain", "od.release") and "port_drive" in text:
+            before, after = (s.replace("drive[", "d[").replace("level[", "v[")
+                             for s in (before, after))
+        if not before or before == after or text.count(before) != 1:
             raise ValueError(f"{self.name}: expected exactly one distinct edit in {self.file}")
-        src.write_text(text.replace(self.before, self.after), encoding="utf8")
+        src.write_text(text.replace(before, after), encoding="utf8")
 
 
 def core_faults():
@@ -185,8 +190,111 @@ def boundary_faults():
 
 
 def port_faults():
-    # Filled with isolated edit sites after the port RTL baseline is available.
-    return []
+    def f(name, case, before, after, file="port.v"):
+        return Fault(name, case, file, before, after)
+
+    return [
+        f("CFG", "rx_config", "set_rx | set_rper | set_ctl", "set_rx | set_tper | set_ctl"),
+        f("PUT", "races", "put & tx_on & ~abt & ~full", "put & ~abt & ~full"),
+        f("SCHED", "races", "sched & tx_on & ~abt", "sched & ~abt"),
+        f("GET", "words", "y3   = port_word;", "y3   = {1'b0, port_word[14:0]};", "core.v"),
+        f("CLR", "gated", "clr_flags = clr & arg[3]", "clr_flags = clr & arg[2]"),
+        f("gate_close", "gated", "closing = ~open & was_open", "closing = ~open"),
+        f("gate_open", "gated", "open & ~set_ctl & ~rst", "open & ~rst"),
+        f("tx_edge", "ports", "tx_edge[1] | cur", "(&tx_edge) | cur"),
+        f("tx_expire", "tx_period", "active & timer == 16'd0", "active & timer <= 16'd1"),
+        f("tx_ask", "words", "left == 4'd0", "left <= 4'd1"),
+        f("tx_back", "owed", "tx_change & ~tx_sel", "~tx_sel"),
+        f("tx_load", "back", "(owed & ~back)", "owed"),
+        f("tx_first", "words", "tx_msb ? buffer_len", "tx_msb ? buffer_len - 4'd1"),
+        f("tx_empty", "clear_udf", "{udf, owed} <= 2'b11", "{udf, owed} <= 2'b01"),
+        f("tx_shift", "words", "at + 4'd1", "at + 4'd2"),
+        f("tx_countdown", "tx_period", "timer <= timer - 16'd1", "timer <= timer - 16'd2"),
+        f("tx_back_clear", "expired_owed", "if (back) owed", "if (back & full) owed"),
+        f("tx_scheduled", "races", "$signed(now - due) >= 16'sd0", "$signed(now - due) > 16'sd0"),
+        f("tx_closed", "gated", "{active, owed} <= 2'b00", "active <= 1'b0"),
+        f("tx_closing", "close_sched", "{full, scheduled, abt} <= 3'b001", "{full, abt} <= 2'b01"),
+        f("rx_edge", "ports", "rx_edge[1] | cur", "(&rx_edge) | cur"),
+        f("rx_start", "rx_period", "rper[15:1]", "rper[14:0]"),
+        f("rx_sample", "periods", "running & rx_timer == 16'd0", "running & rx_timer <= 16'd1"),
+        f("rx_first", "words", "count == 4'd0 ? 16'd0 : partial", "partial"),
+        f("rx_stamp", "words", "(rx_ext & rx_sel)", "(rx_ext & rx_sel & count == 0)"),
+        f("rx_false", "false", "if (false_start) running", "if (false_start & count != 0) running"),
+        f("rx_bit", "words", "bit_in = cur[rx_data]", "bit_in = was[rx_data]"),
+        f("rx_complete", "words", "if (count == rx_len)", "if (count[2:0] == rx_len[2:0])"),
+        f("rx_drop", "overflow", "if (rx_full & ~get)", "if (rx_full & ~get & ~clr_flags)"),
+        f("rx_buffer", "words", "word    <= joined;", "word    <= so_far;"),
+        f("rx_countdown", "periods", "rx_timer <= rx_timer - 16'd1", "rx_timer <= rx_timer - 16'd2"),
+        f("rx_closed", "rx_gate", "running <= 1'b0;\n      count   <= 4'd0;",
+          "running <= 1'b0;\n      count   <= count;"),
+        # Same clock: only one side of each handshake or priority is changed.
+        f("put_delayed", "tx_period", "tx_on & open & full & (ask", "tx_on & open & (full | put) & (ask"),
+        f("put_stall", "stall", "put & tx_on & ~abt & full)", "put & tx_on & ~abt & full & ~load)"),
+        f("get_empty", "get", "get & ~rx_full)", "get & ~rx_full & ~sample)"),
+        f("get_full", "get", "if (rx_full & ~get)", "if (rx_full)"),
+        f("close_put", "close_put", "{full, scheduled, abt} <= 3'b001",
+          "{full, scheduled, abt} <= {put, 2'b01}"),
+        f("close_put_full", "close_put_full", "put & tx_on & ~abt & full)",
+          "put & tx_on & ~abt & full & ~closing)"),
+        f("close_sched", "close_sched", "{full, scheduled, abt} <= 3'b001",
+          "{full, scheduled, abt} <= {1'b0, sched, 1'b1}"),
+        f("replace_due", "schedule", "fire      = scheduled & open", "fire      = scheduled & ~sched & open"),
+        f("reset_shift", "shift_reset", "load | step) & ~tx_reset", "load | step) & (~tx_reset | step)"),
+        f("reset_due", "due_reset", "load | step) & ~tx_reset", "load | step) & (~tx_reset | fire)"),
+        f("reset_sample", "reset_rx", "else if (~rx_reset & (start", "else if ((start"),
+        f("reset_close", "close_tx", "5'd0, closing & ~set_ctl", "5'd0, 1'b0"),
+        f("ctl_close", "close_ctl", "5'd0, closing & ~set_ctl", "5'd0, closing"),
+        f("closed_reset", "closed_reset", "free  = ~open |", "free  = (~open & ~tx_reset) |"),
+        f("clear_udf", "clear_udf", "{udf, owed} <= 2'b11", "{udf, owed} <= {~clr_flags, 1'b1}"),
+        f("clear_ovf", "overflow", "ovf <= 1'b1;", "ovf <= ~clr_flags;"),
+        f("clear_abt", "close_clear", "{full, scheduled, abt} <= 3'b001",
+          "{full, scheduled, abt} <= {2'b00, ~clr_flags}"),
+        f("clear_reset_tx", "combined_11", "set_ctl | (clr & arg[1])", "set_ctl | (clr & arg[1] & ~arg[3])"),
+        f("clear_reset_rx", "combined_13", "set_ctl | (clr & arg[2])", "set_ctl | (clr & arg[2] & ~arg[3])"),
+        f("timer.tx_byte", "periods", "if (set_tper) tper <= b;", "if (set_tper) tper <= b[7:0];"),
+        f("timer.tx_12", "periods", "if (set_tper) tper <= b;", "if (set_tper) tper <= b[11:0];"),
+        f("timer.rx_byte", "periods", "if (set_rper) rper <= b;", "if (set_rper) rper <= b[7:0];"),
+        f("timer.rx_12", "periods", "if (set_rper) rper <= b;", "if (set_rper) rper <= b[11:0];"),
+        f("timer.rx_reload", "periods", "rx_timer <= rper;", "rx_timer <= rper - 1;"),
+        f("timer.tx_reload", "periods", "timer   <= tper;", "timer   <= tper - 1;"),
+        f("timer.schedule_wrap", "wrap", "$signed(now - due) >= 16'sd0", "now >= due"),
+        f("timer.schedule_clear", "races", "if (fire) scheduled", "if (fire & ~step) scheduled"),
+        f("length.tx", "words", "buffer_len <= arg;", "buffer_len <= arg[2:0];"),
+        f("length.tx_last", "words", "left  <= left - 4'd1", "left  <= left - 4'd2"),
+        f("length.rx", "words", "count    <= count + 4'd1", "count    <= (count + 4'd1) & 4'd7"),
+        f("edge.early", "early", "~tx_ext | tx_early", "~tx_ext | (tx_early & ~tx_ext)"),
+        f("edge.rx_gate", "rx_config", "rx_on & open & rx_change", "rx_on & rx_change"),
+        f("edge.tx_msb", "words", "tx_msb ? at - 4'd1", "tx_msb ? at + 4'd1"),
+        f("edge.rx_msb", "words", "joined = rx_msb ?", "joined = tx_early ?"),
+        f("gate.polarity", "gated", "cur[gate] == gate_level", "cur[gate] == 1'b1"),
+        f("gate.release", "gated", "free  = ~open |", "free  = closing |"),
+        f("gate.closed_word", "closed", "put & tx_on & ~abt & ~full", "put & tx_on & open & ~abt & ~full"),
+        f("gate.aborted_put", "close_put", "put & tx_on & ~abt & ~full", "put & tx_on & ~full"),
+        f("gate.aborted_sched", "close_sched", "sched & tx_on & ~abt", "sched & tx_on"),
+        f("ownership.priority", "owners", "p = 3; p >= 0; p = p - 1", "p = 0; p < 4; p = p + 1", "pins.v"),
+        f("ownership.off", "off_close", "own = port_on[p] ?", "own = (port_on[p] | port_free[p]) ?", "pins.v"),
+        f("ownership.thread", "owners", "d | own : d & ~own", "d | own : d", "pins.v"),
+        f("arbitration.release_reset", "races", "fire & value[1] & ~tx_reset", "fire & value[1]"),
+        f("arbitration.release_shift", "races", "fire ? ~value[1] : load | step",
+          "(fire & ~value[1]) | load | step"),
+        f("arbitration.v", "races", "value     <= arg[1:0];", "value     <= arg[2:1];"),
+        f("arbitration.reserved", "races", " & arg[1:0] != 2'd3", ""),
+        f("arbitration.replace", "schedule", "if (sched & tx_on", "if (sched & ~scheduled & tx_on"),
+        f("flag.txe", "races", "rx_full, ~full", "rx_full, ~(active | full)"),
+        f("flag.busy", "gated", "active | full | scheduled", "active | scheduled"),
+        f("flag.load_full", "words", "{active, full, owed} <= 3'b100", "{active, owed} <= 2'b10"),
+        f("flag.udf_timer", "races", "if (tx_ext) {udf, owed}", "if (tx_on) {udf, owed}"),
+        f("reset.stamp", "rx_config", "if (rst) stamp", "if (rst | rx_reset) stamp"),
+        f("reset.rx_ctl", "rx_config", "set_rx | set_rper | set_ctl", "set_rx | set_rper"),
+        f("reset.rx_rx", "rx_config", "set_rx | set_rper | set_ctl", "set_rper | set_ctl"),
+        f("reset.rx_rper", "rx_config", "set_rx | set_rper | set_ctl", "set_rx | set_ctl"),
+        f("reset.rx_tx", "rx_config", "set_rx | set_rper | set_ctl", "set_rx | set_rper | set_ctl | set_tx"),
+        f("reset.tper", "port_restart", "tper <= 16'd0;", "tper <= tper;"),
+        f("reset.rper", "port_restart", "rper <= 16'd0;", "rper <= rper;"),
+        f("reset.tx_enable", "port_restart", "tx_early} <= 11'd0;", "tx_early} <= {tx_on, 10'd0};"),
+        f("reset.rx_enable", "port_restart", "rx_data} <= 15'd0;", "rx_data} <= {rx_on, 14'd0};"),
+        f("reset.ctl", "port_restart", "gate} <= 16'd0;", "gate} <= {4'd0, out, 7'd0};"),
+    ]
 
 
 def validate(faults, no_ports):
