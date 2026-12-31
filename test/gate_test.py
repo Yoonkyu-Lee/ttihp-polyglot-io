@@ -3,6 +3,7 @@
   python test/gate_test.py
 """
 import contextlib
+import hashlib
 import io
 import json
 import re
@@ -23,7 +24,28 @@ CHECKS = f"""
 check_setup -verbose -unconstrained_endpoints -multiple_clock -no_clock -no_input_delay -loops -generated_clocks
 {BANNER}
 """
+IRDROP, LAYOUT = "58-project-irdropreport", "66-project-checkpowerlayout"
+STA = "56-openroad-stapostpnr"
+FANOUT = "design__max_fanout_violation__count"
+IR_METRICS = {"ir__drop__worst": 0.000333, "ir__drop__avg": 3.15e-05, "ir__voltage__worst": 1.2}
+RPT = "".join(f"""+ analyze_power_grid -net {n} -voltage_file /x/{n}.csv
+[INFO PSM-0040] All shapes on net {n} are connected.
+########## IR report #################
+Net              : {n}
+Worstcase voltage: 1.20e+00 V
+Average IR drop  : 3.15e-05 V
+Worstcase IR drop: 3.33e-04 V
+""" for n in ("VPWR", "VGND"))
 SDC = "create_clock -name clk -period 20.0000 [get_ports {clk}]\n"
+
+
+# drv has 9 loads and 3 diodes, big has 10 loads
+CELLS = "".join(f"""\
+ buf {name} (.A(clk),
+    .X({name}_net));
+{"".join(f" buf {name}_{i} (.A({name}_net), .X(x{i}));{chr(10)}" for i in range(loads))}\
+{"".join(f" diode {name}_d{i} (.A({name}_net));{chr(10)}" for i in range(diodes))}""" for name, loads, diodes in (
+    ("drv", 9, 3), ("big", 10, 0)))
 
 
 def good_metrics():
@@ -32,6 +54,7 @@ def good_metrics():
     for suffix in ["", *("__corner:" + c for c in CORNERS)]:
         for names in gate.CORNER_ZERO_METRICS.values():
             metrics.update({n + suffix: 0 for n in names})
+        metrics[FANOUT + suffix] = 0
         for names, _ in gate.CORNER_SLACK_METRICS.values():
             metrics.update({n + suffix: 1.5 for n in names})
     return metrics
@@ -81,18 +104,37 @@ class ChipTest(TempCase):
         for folder in ("gds", "nl", "sdc"):
             (run / "final" / folder).mkdir(parents=True)
         (run / "final/gds" / f"{TOP}.gds").write_bytes(b"\x00\x06\x00\x02\x02\x58")
-        (run / "final/nl" / f"{TOP}.nl.v").write_text(f"module {TOP} (clk);\nendmodule\n")
+        (run / "final/nl" / f"{TOP}.nl.v").write_text(f"module {TOP} (clk);\n{CELLS}endmodule\n")
         (run / "final/sdc" / f"{TOP}.sdc").write_text(SDC)
         for corner in CORNERS:
-            report = run / "56-openroad-stapostpnr" / corner / "checks.rpt"
+            report = run / STA / corner / "checks.rpt"
             report.parent.mkdir(parents=True)
             report.write_text(CHECKS)
+        for folder in ("odb", "lef", "def"):
+            (run / "final" / folder).mkdir()
+            (run / "final" / folder / f"{TOP}.{folder}").write_text(folder)
+        (run / "55-views").mkdir()
+        for view in ("odb", "gds", "lef", "def", "nl"):
+            shutil.copy(next((run / "final" / view).iterdir()), run / "55-views")
+        state = {v: f"/elsewhere/runs/wokwi/55-views/{TOP}.{v}" for v in ("odb", "gds", "lef", "def")}
+        state["nl"] = f"/elsewhere/runs/wokwi/55-views/{TOP}.nl.v"
+        for folder, step in ((IRDROP, "Project.IRDropReport"), (LAYOUT, "Project.CheckPowerLayout"),
+                             (STA, "OpenROAD.STAPostPNR")):
+            (run / folder).mkdir(exist_ok=True)
+            (run / folder / "config.json").write_text(json.dumps({"meta": {"step": step}}))
+            (run / folder / "state_out.json").write_text(json.dumps({**state, "metrics": IR_METRICS}))
+        for folder, views in ((IRDROP, ["odb"]), (LAYOUT, ["odb", "def", "gds", "lef"])):
+            (run / folder / "inputs_sha256.json").write_text(json.dumps(
+                {v: hashlib.sha256((run / "final" / v / f"{TOP}.{v}").read_bytes()).hexdigest() for v in views}))
+        (run / IRDROP / "irdrop.rpt").write_text(RPT)
+        (run / IRDROP / "project-irdropreport.log").write_text(RPT)
         for path, data in {
-            "final/metrics.json": good_metrics(),
+            "final/metrics.json": good_metrics() | IR_METRICS,
             "final/commit_id.json": {"commit": git(repo, "rev-parse", "HEAD")},
             "pdk.json": {"FLOW_VERSION": gate.LIBRELANE_VERSION, "PDK": gate.PDK,
                          "PDK_VERSION": gate.PDK_VERSION},
             "resolved.json": {
+                "VDD_PIN": "VPWR", "GND_PIN": "VGND", "DIODE_CELL": "diode/A",
                 "STA_CORNERS": CORNERS, "PDK": gate.PDK, "CLOCK_PORT": "clk", "CLOCK_PERIOD": 20,
                 "CELL_LIBS": {"*" + c.removeprefix("nom"): ["x.lib"] for c in CORNERS},
                 "meta": {"librelane_version": gate.LIBRELANE_VERSION}},
@@ -131,8 +173,8 @@ class ChipTest(TempCase):
 
     def test_metrics_file_missing(self):
         (self.run_dir / "final/metrics.json").unlink()
-        items = ["metrics_file", *gate.ZERO_METRICS, *gate.CORNER_ZERO_METRICS, *gate.CORNER_SLACK_METRICS]
-        self.assert_only(self.chip(), {i: "MISSING" for i in items})
+        items = ["metrics_file", *gate.ZERO_METRICS, *gate.CORNER_ZERO_METRICS, "max_fanout", *gate.CORNER_SLACK_METRICS]
+        self.assert_only(self.chip(), {**{i: "MISSING" for i in items}, "power_grid": "FAIL"})
 
     def test_metrics_file_broken(self):
         (self.run_dir / "final/metrics.json").write_text('{"route__drc_errors": 0,')
@@ -156,12 +198,15 @@ class ChipTest(TempCase):
             for content, status in ((b"", "FAIL"), (b"garbage", "FAIL"), (None, "MISSING")):
                 with self.subTest(item=item, content=content):
                     path.unlink() if content is None else path.write_bytes(content)
-                    self.assert_only(self.chip(), {item: status})
+                    # without the final view the steps that used it cannot be tied to it
+                    tied = {"power_grid": "FAIL"} if item == "gds" else {"max_fanout": "FAIL"}
+                    self.assert_only(self.chip(), {item: status, **tied})
             path.write_bytes(good)
 
     def test_top_module_missing(self):
         self.patch("final/commit_id.json", commit=self.commit_info("project:\n  tiles: '1x1'\n"))
-        self.assert_only(self.chip(), {"gds": "MISSING", "netlist": "MISSING", "clock": "MISSING"})
+        self.assert_only(self.chip(), {
+            "gds": "MISSING", "netlist": "MISSING", "clock": "MISSING", "power_grid": "FAIL"})
 
     def commit_info(self, text):
         (self.repo / "info.yaml").write_text(text)
@@ -202,7 +247,190 @@ class ChipTest(TempCase):
 
     def test_sta_reports_missing(self):
         shutil.rmtree(self.run_dir / "56-openroad-stapostpnr")
-        self.assert_only(self.chip(), {"unconstrained_paths": "MISSING"})
+        self.assert_only(self.chip(), {"unconstrained_paths": "MISSING", "max_fanout": "MISSING"})
+
+    def fanout(self, status, *drivers, exceptions=(), corners=CORNERS, text="", limit=8):
+        """drivers: (name, fanout) rows STA lists; the counts follow them"""
+        rows = "".join(f"{n}/X {limit:20} {k:6} {str(limit - k) if k != limit + 1 else '':>6} (VIOLATED)\n" for n, k in drivers)
+        for corner in corners:
+            (self.run_dir / STA / corner / "checks.rpt").write_text(
+                f"max fanout\n\nPin   Limit Fanout  Slack\n-----\n{rows}\n\n{BANNER}\n{CHECKS}")
+            self.patch("final/metrics.json", **{f"{FANOUT}__corner:{corner}": len(drivers), FANOUT: len(drivers)})
+        result = self.chip(*(a for e in exceptions for a in ("--fanout-exception", e)))
+        self.assert_only(result, {} if status == "PASS" else {"max_fanout": status})
+        self.assertIn(text, result[2])
+
+    def test_fanout_diodes_are_not_loads(self):
+        self.rewrite("final/nl/" + TOP + ".nl.v", " buf drv_8 ", " diode drv_8 ")
+        shutil.copy(self.run_dir / f"final/nl/{TOP}.nl.v", self.run_dir / "55-views")
+        self.fanout("PASS", ("drv", 12), text="except allowed by --fanout-exception: none")
+
+    def test_fanout_over_the_limit(self):
+        self.fanout("FAIL", ("drv", 12), text="drv/X=9 (limit 8)")
+        self.fanout("FAIL", ("drv", 12), ("big", 10), exceptions=["big/X=10"], text="drv/X=9 (limit 8)")
+
+    def test_fanout_one_corner_only(self):
+        self.fanout("FAIL", ("big", 10), corners=CORNERS[1:2], text="big/X=10")
+
+    def test_fanout_named_exception(self):
+        self.fanout("PASS", ("big", 10), exceptions=["big/X=10"], text="allowed by --fanout-exception: big/X=10 (limit 8)")
+        for wrong in ("big/X=9", "big/X=11", "drv/X=10"):
+            self.fanout("FAIL", ("big", 10), exceptions=[wrong], text="big/X=10 (limit 8)")
+        self.fanout("FAIL", exceptions=["big/X=10"], text="matches no driver")
+
+    def test_fanout_limit_of_sta(self):
+        self.fanout("FAIL", ("big", 10), limit=9, exceptions=["big/X=10"], text="STA used limit 9, more than 8")
+        self.fanout("FAIL", ("big", 10), limit=10, text="STA used limit 10, more than 8")
+        self.fanout("FAIL", ("big", 10), limit=7, text="big/X=10 (limit 7)")
+
+    def test_fanout_line_break_after_the_parenthesis(self):
+        self.rewrite("final/nl/" + TOP + ".nl.v", " (.", " (\n    .")
+        self.rewrite("final/nl/" + TOP + ".nl.v", "));", ")\n  );")
+        shutil.copy(self.run_dir / f"final/nl/{TOP}.nl.v", self.run_dir / "55-views")
+        self.fanout("PASS", ("big", 10), exceptions=["big/X=10"])
+
+    def test_fanout_list_unreadable(self):
+        self.fanout("FAIL", ("big", 11), exceptions=["big/X=10"], text="STA counts 11 loads, the netlist 10")
+        self.fanout("FAIL", ("gone", 10), text="gone/X: STA counts 10")
+        self.patch("final/metrics.json", **{FANOUT + SLOW: 2})
+        self.assert_only(self.chip(), {"max_fanout": "FAIL"})
+
+    def test_fanout_other_corner_in_the_total(self):
+        self.patch("final/metrics.json", **{FANOUT: 1})
+        self.assert_only(self.chip(), {"max_fanout": "FAIL"})
+
+    def test_fanout_nothing_to_judge(self):
+        for name, key in (("resolved.json", "DIODE_CELL"), ("final/metrics.json", FANOUT), ("final/metrics.json", FANOUT + SLOW)):
+            good = (self.run_dir / name).read_text()
+            self.patch(name, **{key: None})
+            self.assert_only(self.chip(), {"max_fanout": "MISSING"})
+            (self.run_dir / name).write_text(good)
+
+    def test_fanout_other_netlist(self):
+        (self.run_dir / "55-views" / f"{TOP}.nl.v").write_text("module x;\n")
+        self.assert_only(self.chip(), {"max_fanout": "FAIL"})
+
+    def test_fanout_exception_malformed(self):
+        for text in ("big/X", "big/X=", "=3", "big/X=ten"):
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                self.chip("--fanout-exception", text)
+
+    def power_grid(self, status, text=""):
+        result = self.chip()
+        self.assert_only(result, {"power_grid": status})
+        self.assertIn(text, result[2])
+
+    def rewrite(self, name, old, new):
+        path = self.run_dir / name
+        text = path.read_text()
+        self.assertIn(old, text)
+        path.write_text(text.replace(old, new))
+
+    def test_power_grid_unrelated_step(self):
+        # the success lines of a step that only sounds alike must not count
+        fake = self.run_dir / "01-unrelated-irdropreport"
+        (self.run_dir / IRDROP).rename(fake)
+        (fake / "config.json").write_text('{"meta": {"step": "Unrelated.IRDropReport"}}')
+        (fake / "unrelated-irdropreport.log").write_text(RPT + "[ERROR XYZ-0001] something else\n")
+        self.power_grid("MISSING")
+
+    def test_power_grid_rerun(self):
+        shutil.copytree(self.run_dir / IRDROP, self.run_dir / "59-project-irdropreport-1")
+        self.power_grid("FAIL", "2 Project.IRDropReport steps")
+
+    def test_power_grid_name_without_step_id(self):
+        (self.run_dir / IRDROP / "config.json").write_text("{}")
+        self.power_grid("FAIL", "does not say")
+
+    def test_power_grid_state_not_valid(self):
+        for text in ("{}", "", '{"metrics": 1}'):
+            (self.run_dir / IRDROP / "state_out.json").write_text(text)
+            self.power_grid("FAIL", "did not finish")
+
+    def test_power_grid_any_error_in_log(self):
+        for line in ("[ERROR XYZ-0001] something else", "[WARNING PSM-0038] x", "[WARNING PSM-0043] x"):
+            for name in (f"{IRDROP}/project-irdropreport.log", f"{IRDROP}/irdrop.rpt", f"{LAYOUT}/x.log"):
+                path = self.run_dir / name
+                good = path.read_text() if path.exists() else ""
+                path.write_text(good + line)
+                self.power_grid("FAIL", path.name)
+                path.write_text(good)
+
+    def test_power_grid_no_log(self):
+        (self.run_dir / IRDROP / "project-irdropreport.log").write_text("")
+        self.power_grid("FAIL", "no log")
+
+    def test_power_grid_report_per_net(self):
+        second = RPT.index("+ analyze", 1)
+        connected = "[INFO PSM-0040] All shapes on net VGND are connected.\n"
+        for text in ("", RPT[:second], RPT.replace(connected, ""), RPT + RPT[second:],
+                     connected + RPT.replace(connected, ""), RPT[:second] + RPT[second:].replace("Worstcase", "x")):
+            (self.run_dir / IRDROP / "irdrop.rpt").write_text(text)
+            self.power_grid("FAIL")
+
+    def test_power_grid_all_nets_of_the_config(self):
+        # one list set, the other left to the default pin
+        self.patch("resolved.json", VDD_NETS=["VPWR", "VAPWR"])
+        self.power_grid("FAIL")
+
+    def test_power_grid_nets_unknown(self):
+        self.patch("resolved.json", GND_PIN=None)
+        self.power_grid("MISSING")
+
+    def test_power_grid_other_layout(self):
+        for step, view in ((IRDROP, "odb"), *((LAYOUT, v) for v in ("odb", "def", "gds", "lef"))):
+            path = self.run_dir / step / "inputs_sha256.json"
+            good = path.read_text()
+            for digest in ("0" * 64, None):
+                self.patch(f"{step}/inputs_sha256.json", **{view: digest})
+                self.power_grid("FAIL", f"{step} did not check final/{view}")
+                path.write_text(good)
+            path.unlink()
+            self.power_grid("FAIL", f"{step} did not check final/{view}")
+            path.write_text(good)
+
+    def test_power_grid_view_rewritten_after_the_check(self):
+        # the paths in state_out.json still lead to the files in final/, but those are newer
+        for view in ("odb", "def", "gds", "lef"):
+            paths = [self.run_dir / d / f"{TOP}.{view}" for d in ("55-views", f"final/{view}")]
+            good = paths[0].read_bytes()
+            for path in paths:
+                path.write_bytes(good + b"x")
+            self.power_grid("FAIL", f"{LAYOUT} did not check final/{view}")
+            for path in paths:
+                path.write_bytes(good)
+
+    def test_power_grid_empty_views(self):
+        empty = hashlib.sha256(b"").hexdigest()
+        for view in ("odb", "def", "lef"):
+            for path in (f"55-views/{TOP}.{view}", f"final/{view}/{TOP}.{view}"):
+                (self.run_dir / path).write_bytes(b"")
+            self.patch(f"{LAYOUT}/inputs_sha256.json", **{view: empty})
+            self.power_grid("FAIL", f"{LAYOUT} did not check final/{view}")
+
+    def test_power_grid_ir_values(self):
+        for key, value in (("ir__drop__worst", 0.000336), ("ir__drop__worst", 0.1), ("ir__drop__avg", 3.2e-05),
+                           ("ir__voltage__worst", 1.1), ("ir__voltage__worst", None)):
+            good = (self.run_dir / "final/metrics.json").read_text()
+            self.patch("final/metrics.json", **{key: value})
+            self.power_grid("FAIL", f"{key} is {value}, irdrop.rpt says")
+            (self.run_dir / "final/metrics.json").write_text(good)
+
+    def test_power_grid_ir_number_formats(self):
+        for text, status in (("0.000333", "PASS"), ("3.33E-4", "PASS"), ("+.333e-03", "PASS"),
+                             ("3.33e+04", "FAIL"), ("3.33", "FAIL"), ("1.2.3", "FAIL"), ("nan", "FAIL"), ("inf", "FAIL")):
+            (self.run_dir / IRDROP / "irdrop.rpt").write_text(RPT.replace("3.33e-04", text))
+            self.assertEqual(self.chip()[1]["power_grid"], status, text)
+
+    def test_power_grid_layout_check_skipped(self):
+        shutil.rmtree(self.run_dir / LAYOUT)
+        self.power_grid("MISSING", "0 Project.CheckPowerLayout steps")
+
+    def test_shown_but_not_judged(self):
+        self.patch("final/metrics.json", design__power_grid_violation__count=11997)
+        result = self.chip()
+        self.assert_only(result, {})
+        self.assertIn("not judged: 11997", result[2])
 
     def test_tiles(self):
         for line, status in (('tiles: "8x5"', "FAIL"), ('tiles: "9x4"', "FAIL"), ('tiles: "0x1"', "FAIL"),

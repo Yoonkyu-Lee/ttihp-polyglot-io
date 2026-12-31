@@ -2,11 +2,12 @@
 """Gate checks that do not trust exit codes.
 
   gate.py sim  --required NAMES.txt RESULTS.xml [RESULTS.xml ...]
-  gate.py chip RUN_DIR REPO_DIR [--allow-missing ITEM]
+  gate.py chip RUN_DIR REPO_DIR [--allow-missing ITEM] [--fanout-exception DRIVER=LOADS]
 
 One PASS / FAIL / MISSING line per item. Exit 1 on any FAIL or any MISSING not allowed.
 """
 import argparse
+import hashlib
 import json
 import math
 import re
@@ -25,6 +26,7 @@ LIBRELANE_VERSION = "3.1.0"
 PDK = "ihp-sg13cmos5l"
 PDK_VERSION = "e73adb4045731ddec21634146d536380057f6a26"
 MAX_TILES = (8, 4)
+FANOUT_LIMIT = 8  # 자료: default_max_fanout in the PDK's sg13cmos5l_stdcell liberty files
 
 # Items whose metrics must all be exactly 0.
 ZERO_METRICS = {
@@ -49,7 +51,6 @@ ZERO_METRICS = {
         "antenna__violating__nets",
         "antenna__violating__pins",
     ],
-    "power_grid": ["design__power_grid_violation__count"],
     "disconnected_pins": ["design__critical_disconnected_pin__count"],
 }
 # Same, but for every STA corner and the total, which also covers corners not in STA_CORNERS.
@@ -71,7 +72,7 @@ CORNER_SLACK_METRICS = {
 }
 CHIP_ITEMS = [
     "metrics_file", "config_file", "gds", "netlist",
-    *ZERO_METRICS, "corners", *CORNER_ZERO_METRICS, *CORNER_SLACK_METRICS,
+    *ZERO_METRICS, "power_grid", "corners", *CORNER_ZERO_METRICS, "max_fanout", *CORNER_SLACK_METRICS,
     "clock", "unconstrained_paths", "tiles", "commit", "clean_tree",
     "pdk_version", "librelane_version",
 ]
@@ -166,6 +167,152 @@ def check_corners(config):
     if unused:
         return corners, FAIL, f"cell library corners never analysed: {' '.join(unused)}"
     return corners, PASS, " ".join(corners)
+
+
+def find_step(run, step_id):
+    """The one step directory with this ID, and its output state. Reruns make it ambiguous."""
+    slug = step_id.lower().replace(".", "-")
+    found = [d for d in sorted(run.glob("[0-9]*-*")) if d.is_dir() and (
+        re.fullmatch(rf"\d+-{slug}(-\d+)?", d.name)
+        or (load_json(d / "config.json")[0].get("meta") or {}).get("step") == step_id)]
+    if len(found) != 1:
+        names = " ".join(d.name for d in found)
+        return None, {}, FAIL if found else MISSING, f"{len(found)} {step_id} steps found {names}".rstrip()
+    step = found[0]
+    if (load_json(step / "config.json")[0].get("meta") or {}).get("step") != step_id:
+        return None, {}, FAIL, f"{step.name}: config.json does not say {step_id}"
+    state, *_ = load_json(step / "state_out.json")
+    if not isinstance(state.get("metrics"), dict):
+        return None, {}, FAIL, f"{step.name} did not finish"
+    return step, state, PASS, step.name
+
+
+def same_view(run, state, view):
+    """The view this step left behind is the one in final/, and not empty."""
+    recorded = Path(str(state.get(view)).replace("\\", "/"))
+    try:
+        data = (run / recorded.parent.name / recorded.name).read_bytes()
+        return bool(data) and data == (run / "final" / view / recorded.name).read_bytes()
+    except OSError:
+        return False
+
+
+def views_not_checked(run, step, views, name):
+    """Views whose file in final/ is empty or not the one the step recorded (record_inputs in the plugin)."""
+    seen = load_json(step / "inputs_sha256.json")[0]
+    problems = []
+    for view in views:
+        try:
+            data = (run / "final" / view / f"{name}.{view}").read_bytes()
+        except OSError:
+            data = b""
+        if not data or seen.get(view) != hashlib.sha256(data).hexdigest():
+            problems.append(f"{step.name} did not check final/{view}")
+    return problems
+
+
+def report_value(text, label):
+    """The number in "label : 3.33e-04 V", or None."""
+    found = re.search(rf"^{label}\s*:\s*(\S+) V\s*$", text, re.M)
+    try:
+        value = float(found[1]) if found else math.nan
+    except ValueError:
+        return None
+    return value if math.isfinite(value) else None
+
+
+def check_power_grid(run, config, metrics, name):
+    """Supply nets fully connected in the IR drop step, and both power steps belong to the final layout."""
+    # 자료: design__power_grid_violation__count comes from GeneratePDN; later steps inherit it unchanged.
+    # 측정: check_power_grid run by hand on the databases gives the same 11997 after GeneratePDN and
+    # 0 after the next step, which powers the SRAMs. So it is shown but not judged.
+    note = f"(GeneratePDN, not judged: {metrics.get('design__power_grid_violation__count', '<missing>')})"
+    nets = [n for many, one in (("VDD_NETS", "VDD_PIN"), ("GND_NETS", "GND_PIN"))
+            for n in config.get(many) or [config.get(one)]]
+    if None in nets:
+        return MISSING, f"supply nets not in resolved.json {note}"
+    step, _, status, detail = find_step(run, "Project.IRDropReport")
+    if step is None:
+        return status, f"{detail} {note}"
+    layout, _, status, detail = find_step(run, "Project.CheckPowerLayout")
+    if layout is None:
+        return status, f"{detail} {note}"
+
+    problems = []
+    if not read_text(step / "project-irdropreport.log"):
+        problems.append("no log")
+    for path in sorted(p for d in (step, layout) for e in ("*.log", "*.rpt") for p in d.glob(e)):
+        problems += [f"{path.name}: {e}" for e in sorted(set(
+            re.findall(r"\bERROR\b.*|\bPSM-00(?:38|39|43|69)\b", read_text(path) or "")))]
+    parts = re.split(r"^\+ analyze_power_grid -net (\S+).*$", read_text(step / "irdrop.rpt") or "", flags=re.M)
+    reports = dict(zip(parts[1::2], parts[2::2]))
+    if sorted(parts[1::2]) != sorted(nets):
+        problems.append(f"irdrop.rpt covers {parts[1::2]}")
+    problems += [f"irdrop.rpt does not call {n} connected" for n in nets if not (
+        f"All shapes on net {n} are connected." in reports.get(n, "")
+        and re.search(rf"^Net\s*: {re.escape(n)}$", reports[n], re.M)
+        and report_value(reports[n], "Worstcase IR drop") is not None)]
+    # 자료: LibreLane takes these metrics from the first net in the report, which prints three digits.
+    for key, label in (("ir__drop__worst", "Worstcase IR drop"), ("ir__drop__avg", "Average IR drop"),
+                       ("ir__voltage__worst", "Worstcase voltage")):
+        value = report_value(reports.get(nets[0], ""), label)
+        if value is None or not is_number(metrics.get(key)) or not math.isclose(value, metrics[key], rel_tol=5e-3):
+            problems.append(f"{key} is {metrics.get(key)}, irdrop.rpt says {value}")
+    problems += views_not_checked(run, step, ["odb"], name)
+    problems += views_not_checked(run, layout, ["odb", "def", "gds", "lef"], name)
+    if problems:
+        return FAIL, f"{step.name}: {'; '.join(problems)} {note}"
+    return PASS, f"{' '.join(nets)} connected in {step.name}, layout checked in {layout.name} {note}"
+
+
+def check_fanout(run, config, metrics, corners, allowed):
+    """Every driver STA reports has no more loads than the limit STA used, antenna diodes left out."""
+    metric = "design__max_fanout_violation__count"
+    counts = [metrics.get(f"{metric}__corner:{c}") for c in corners]
+    if not corners or not all(map(is_number, [metrics.get(metric), *counts])):
+        return MISSING, f"{metric} or STA corners missing"
+    diode = (config.get("DIODE_CELL") or "").split("/")[0]
+    if not diode:
+        return MISSING, "DIODE_CELL not in resolved.json"
+    step, state, status, detail = find_step(run, "OpenROAD.STAPostPNR")
+    if step is None:
+        return status, detail
+    if not same_view(run, state, "nl"):
+        return FAIL, f"{step.name} saw another or an empty netlist than final/nl"
+    reported = set()
+    for corner, count in zip(corners, counts):
+        section = re.search(r"^max fanout$(.*?)(?:^=|\Z)", read_text(step / corner / "checks.rpt") or "", re.S | re.M)
+        rows = re.findall(r"^(\S+)\s+(\d+)\s+(\d+)\s.*\(VIOLATED\)", section[1] if section else "", re.M)
+        if len(rows) != count:
+            return FAIL, f"{corner}: {count} violations counted, {len(rows)} listed"
+        reported.update(rows)
+    if metrics[metric] not in counts:
+        return FAIL, f"{metrics[metric]} violations in total, {counts} per corner"
+
+    netlist = read_text(run / "final/nl" / Path(state["nl"].replace("\\", "/")).name)
+    cells, pins, on_net = {}, {}, {}
+    for cell, inst, body in re.findall(r"^\s*(\w+)\s+\\?(\S+)\s*\(\s*(\..*?)\)\s*;", netlist, re.S | re.M):
+        cells[inst] = cell
+        for pin, nets in re.findall(r"\.(\w+)\s*\(([^()]*)\)", body):
+            pins[f"{inst}/{pin}"] = nets.strip()
+            for net in re.split(r"[\s,{}]+", nets):
+                on_net.setdefault(net, []).append(inst)
+    problems, shown = [], []
+    for driver, limit, fanout in sorted(reported):
+        sinks = on_net.get(pins.get(driver), [])
+        loads = sum(cells[i] != diode for i in sinks) - 1
+        if int(limit) > FANOUT_LIMIT:
+            problems.append(f"{driver}: STA used limit {limit}, more than {FANOUT_LIMIT}")
+        elif len(sinks) - 1 != int(fanout):
+            problems.append(f"{driver}: STA counts {fanout} loads, the netlist {len(sinks) - 1}")
+        elif loads > int(limit):
+            (shown if allowed.get(driver) == loads else problems).append(f"{driver}={loads} (limit {limit})")
+    problems += [f"--fanout-exception {d}={n} matches no driver over the limit" for d, n in allowed.items()
+                 if not any(s.startswith(f"{d}={n} ") for s in shown)]
+    if problems:
+        return FAIL, "; ".join(problems)
+    return PASS, (f"{len(reported)} drivers reported by STA, without {diode} within the limit except "
+                  f"allowed by --fanout-exception: {' '.join(shown) or 'none'}")
 
 
 def check_clock(sdc, config):
@@ -280,6 +427,8 @@ def run_chip(args):
     for item, names in ZERO_METRICS.items():
         report.add(item, *judge_metrics(metrics, [(n, n) for n in names], judge_zero))
 
+    report.add("power_grid", *check_power_grid(run, config, metrics, name))
+
     corners, *result = check_corners(config)
     report.add("corners", *result)
 
@@ -294,6 +443,7 @@ def run_chip(args):
         if item == "unannotated_nets":
             detail += f" (before filter: {metrics.get('timing__unannotated_net__count', '<missing>')})"
         report.add(item, status, detail)
+    report.add("max_fanout", *check_fanout(run, config, metrics, corners, dict(args.fanout_exception)))
     for item, (names, no_path) in CORNER_SLACK_METRICS.items():
         keys = per_corner(names)
         status, detail = judge_metrics(metrics, keys, judge_slack)
@@ -392,6 +542,13 @@ def run_sim(args):
     return report.finish()
 
 
+def fanout_exception(text):
+    driver, _, loads = text.rpartition("=")
+    if not driver:
+        raise ValueError(text)
+    return driver, int(loads)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -405,6 +562,8 @@ def main(argv=None):
     chip.add_argument("repo_dir", type=Path)
     chip.add_argument("--allow-missing", action="append", default=[], choices=CHIP_ITEMS, metavar="ITEM",
                       help="accept MISSING (never FAIL) for this item: " + " ".join(CHIP_ITEMS))
+    chip.add_argument("--fanout-exception", action="append", default=[], type=fanout_exception, metavar="DRIVER=LOADS",
+                      help="accept this driver over the fanout limit with exactly this many loads (diodes not counted)")
     chip.set_defaults(run=run_chip)
     args = parser.parse_args(argv)
     return args.run(args)

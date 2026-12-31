@@ -13,11 +13,11 @@
 
   "//": "PL_TARGET_DENSITY_PCT - You can increase this if Global Placement fails with error GPL-0302.",
   "//": "Users have reported that values up to 80 worked well for them.",
-  "PL_TARGET_DENSITY_PCT": 60,
+  "PL_TARGET_DENSITY_PCT": 45,
 
   "//": "CLOCK_PERIOD - Increase this in case you are getting setup time violations.",
-  "//": "The value is in nanoseconds, so 20ns == 50MHz.",
-  "CLOCK_PERIOD": 20,
+  "//": "The value is in nanoseconds, so 16.667ns == 60MHz.",
+  "CLOCK_PERIOD": 16.667,
 
   "//": "Hold slack margin - Increase them in case you are getting hold violations.",
   "PL_RESIZER_HOLD_SLACK_MARGIN": 0.1,
@@ -30,6 +30,74 @@
   "//": "If you need a custom clock configuration, read the following documentation first:",
   "//": "https://tinytapeout.com/faq/#how-can-i-map-an-additional-external-clock-to-one-of-the-gpios",
   "CLOCK_PORT": "clk",
+
+  "//": "======== IHP SRAM macros, method from TinyTapeout/ttihp-cmos5l-sram-example (15ac9bc, Apache-2.0) ========",
+
+  "//": "librelane_plugin_sram_pdn.py: runs after the PDN generator and powers the macros.",
+  "//": "librelane_plugin_sram_irdrop.py: checks the SRAM supplies and runs the IR drop report on a temporary copy without the SRAM LEF's false Metal4 obstruction.",
+  "meta": {
+    "flow": "Classic",
+    "substituting_steps": {
+      "+OpenROAD.GeneratePDN": "Project.ExtendPowerStripes",
+      "OpenROAD.IRDropReport": "Project.IRDropReport",
+      "+Checker.IllegalOverlap": "Project.CheckPowerLayout"
+    }
+  },
+
+  "//": "Instance names must match the flattened hierarchy. FS puts the pins on top, facing the logic.",
+  "//": "x = 3.36 + n * 11.24 (n = 0, 38) lines the macros' power columns up with the PDN stripes.",
+  "MACROS": {
+    "RM_IHPSG13_1P_1024x32_c2_bm_bist": {
+      "instances": {
+        "pmem": { "location": [3.36, 3.78], "orientation": "FS" }
+      },
+      "gds": ["pdk_dir::libs.ref/sg13cmos5l_sram/gds/RM_IHPSG13_1P_1024x32_c2_bm_bist.gds"],
+      "lef": ["pdk_dir::libs.ref/sg13cmos5l_sram/lef/RM_IHPSG13_1P_1024x32_c2_bm_bist.lef"],
+      "lib": {
+        "*_typ_*": ["pdk_dir::libs.ref/sg13cmos5l_sram/lib/RM_IHPSG13_1P_1024x32_c2_bm_bist_typ_1p20V_25C.lib"],
+        "*_fast_*": ["pdk_dir::libs.ref/sg13cmos5l_sram/lib/RM_IHPSG13_1P_1024x32_c2_bm_bist_fast_1p32V_m55C.lib"],
+        "*_slow_*": ["pdk_dir::libs.ref/sg13cmos5l_sram/lib/RM_IHPSG13_1P_1024x32_c2_bm_bist_slow_1p08V_125C.lib"]
+      }
+    },
+    "RM_IHPSG13_1P_1024x16_c2_bm_bist": {
+      "instances": {
+        "dmem": { "location": [430.48, 3.78], "orientation": "FS" }
+      },
+      "gds": ["pdk_dir::libs.ref/sg13cmos5l_sram/gds/RM_IHPSG13_1P_1024x16_c2_bm_bist.gds"],
+      "lef": ["pdk_dir::libs.ref/sg13cmos5l_sram/lef/RM_IHPSG13_1P_1024x16_c2_bm_bist.lef"],
+      "lib": {
+        "*_typ_*": ["pdk_dir::libs.ref/sg13cmos5l_sram/lib/RM_IHPSG13_1P_1024x16_c2_bm_bist_typ_1p20V_25C.lib"],
+        "*_fast_*": ["pdk_dir::libs.ref/sg13cmos5l_sram/lib/RM_IHPSG13_1P_1024x16_c2_bm_bist_fast_1p32V_m55C.lib"],
+        "*_slow_*": ["pdk_dir::libs.ref/sg13cmos5l_sram/lib/RM_IHPSG13_1P_1024x16_c2_bm_bist_slow_1p08V_125C.lib"]
+      }
+    }
+  },
+
+  "PDN_MACRO_CONNECTIONS": [
+    "pmem VPWR VGND VDD! VSS!",
+    "pmem VPWR VGND VDDARRAY! VSS!",
+    "dmem VPWR VGND VDD! VSS!",
+    "dmem VPWR VGND VDDARRAY! VSS!"
+  ],
+
+  "//": "Pin columns of each supply net that must be under a stripe: left array, band, right array.",
+  "//": "측정: what ExtendPowerStripes draws for this placement. Update after changing the placement or PDN_V*.",
+  "SRAM_SUPPLY_COLUMNS": { "pmem": [8, 2, 9], "dmem": [4, 2, 3] },
+
+  "PDN_CFG": "dir::pdn_cfg.tcl",
+  "EXTEND_STRIPES_SRAM_ARRAY_EVERY_OTHER": true,
+  "//": "pdngen checks the SRAM power before ExtendPowerStripes connects it; LVS and the IR drop report check it afterwards.",
+  "ERROR_ON_PDN_VIOLATIONS": 0,
+
+  "//": "Magic DRC flags errors inside the SRAM macros; the Tiny Tapeout precheck runs KLayout DRC instead.",
+  "RUN_MAGIC_DRC": 0,
+
+  "//": "Magic extracts the SRAM from its LEF abstract, so the stripes over it count as illegal overlaps. Project.CheckPowerLayout fails on any outside the known gaps.",
+  "ERROR_ON_ILLEGAL_OVERLAPS": 0,
+
+  "//": "The SRAM outputs may drive only 0.064 pF and its inputs have a slew limit. The limits stay; repair aims further below them (default 20 %).",
+  "DESIGN_REPAIR_MAX_CAP_PCT": 60,
+  "DESIGN_REPAIR_MAX_SLEW_PCT": 60,
 
   "//": "Configuration docs: https://librelane.readthedocs.io/en/latest/reference/configuration.html",
 
@@ -58,8 +126,11 @@
   "IO_PIN_H_LENGTH": 2,
   "IO_PIN_V_LENGTH": 2,
 
-  "PDN_VPITCH": 50.0,
+  "//": "PDN stripes matched to the SRAM's Metal4 power columns: 44.96 = 4 x 11.24 um column pitch.",
+  "PDN_VPITCH": 44.96,
   "PDN_VWIDTH": 2.1,
+  "PDN_VSPACING": 3.52,
+  "PDN_VOFFSET": 6.15,
 
   "//": "Clock",
   "RUN_CTS": 1,

@@ -2,14 +2,16 @@
 
 # Polyglot IO
 
-A reprogrammable protocol emulator on IHP 130nm (Tiny Tapeout, 8x4 tiles), for the [Jane Street protocol emulator ASIC competition](https://blog.janestreet.com/protocol-emulator-asic-competition/). Status: build flow setup. The RTL is still the template adder.
+A reprogrammable protocol emulator on IHP 130nm (Tiny Tapeout, 8x4 tiles), for the [Jane Street protocol emulator ASIC competition](https://blog.janestreet.com/protocol-emulator-asic-competition/). Status: the RTL and the UART, SPI and I2C firmware pass their simulations; the full design has not been placed and routed yet.
 
 ```text
 info.yaml       Tiny Tapeout project settings and pinout
 src/            RTL and hardening config
-test/           cocotb tests, pin checkers (check_*.py) and gate checks (gate.py)
+*.py            LibreLane steps that power the SRAM macros and check the result; loaded from here only
+fw/             assembler (asm.py) and protocol firmware (*.s)
+test/           reference model, pin checkers (check_*.py), RTL comparison and gate checks (gate.py)
 exam/           sealed exam: two protocols drawn before, and opened after, the design freeze
-docs/           datasheet source (info.md)
+docs/           datasheet source (info.md) and the instruction set (isa.md)
 .github/        CI: tests, GDS, precheck, gate-level test, docs
 .devcontainer/  local hardening environment from the template
 ```
@@ -19,7 +21,7 @@ docs/           datasheet source (info.md)
 ```bash
 pip install -r test/requirements.txt   # also needs Icarus Verilog
 make -C test
-python -m unittest discover -s test -p "*_test.py"   # the checkers check themselves; standard library only
+python -m unittest discover -s test -p "*_test.py"   # standard library only; power_check_test.py needs LibreLane and is skipped without it
 python -m unittest discover -s exam -p "*_test.py"
 ```
 
