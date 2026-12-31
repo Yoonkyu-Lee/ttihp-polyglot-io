@@ -5,7 +5,12 @@ the first synchronizer flop's optional late capture is injected here.
 """
 
 import argparse
+from concurrent.futures import ProcessPoolExecutor
+from contextlib import nullcontext
+from dataclasses import replace
+from itertools import repeat
 import json
+import os
 from pathlib import Path
 from random import Random
 import sys
@@ -21,6 +26,11 @@ ROOT = Path(__file__).resolve().parents[1]
 HZ = 60_000_000
 PAD = 5 * NS
 READY = 2000
+# 추론: setup 시간과 클럭 불확실성을 합친 창. 실리콘 측정값은 없다.
+SETUP = 1 * NS
+SILICON = {f"I-{i}" for i in range(34, 42)}
+SILICON_LABEL = "실리콘에서만 잴 수 있음"
+MODULE = {m.Config: m for m in (uart, spi, i2c)}
 
 # ISA indices, including the drive contribution on bidirectional inputs.
 PINS = {
@@ -68,6 +78,32 @@ def ceiling(ps):
     return -(-ps * HZ // SECOND)
 
 
+def phases(mod, c):
+    """Keep the original 16-point grid and straddle all four thread slots."""
+    offsets = {i * 4 * SECOND // (16 * HZ) for i in range(16)}
+    if mod is uart:
+        event = 2 * c.rx_period
+    elif mod is spi:
+        event = c.period * (3 if c.role == "target" else 1)
+    else:
+        event = 2000000 + (c.fall if c.role == "target" else 0)
+    # First RX start, CS assertion, GO or resolved SDA START at FF1.
+    arrival = event + c.phase + PAD
+    first = ceiling(arrival + SETUP // 2)
+    for n in range(first, first + 4):
+        offsets.add(tick(n) - arrival - SETUP // 2)
+    return sorted(offsets)
+
+
+def trials(mod, c, quick):
+    if quick:
+        yield c
+        return
+    for delta in phases(mod, c):
+        for seed in (c.seed, c.seed + 1):
+            yield replace(c, phase=c.phase + delta, seed=seed)
+
+
 def idle(mod, c):
     if mod is uart:
         return {"rx": 1}
@@ -113,9 +149,10 @@ class Board:
         s = self.sim
         # Report rejects X in the public trace. Continue with a binary
         # sample so a contention failure still reaches the checker.
-        n = ceiling(s.now + PAD)
-        if not s.now:
-            s.after(tick(n), self.sample, i, value)
+        arrival = s.now + PAD
+        n = ceiling(arrival)
+        if not s.now or tick(n) - arrival >= SETUP:
+            s.after(tick(n) - s.now, self.sample, i, value)
             return
         # A sub-clock pulse can have both edges before one sample. Use
         # one decision per flop per edge so the two cannot arrive reversed.
@@ -231,7 +268,8 @@ def responses(mod, c, w):
 
 def judge(mod, c, wave):
     report = mod.check(wave, c)
-    missing = sorted(item for item in exercised(mod, c) if not report[item].count)
+    digital = exercised(mod, c) - SILICON
+    missing = sorted(item for item in digital if not report[item].count)
     failures = report.failures()
     reasons = []
     if failures:
@@ -251,40 +289,73 @@ def scenes():
             yield mod, c
 
 
-def run_scene(mod, c, build=assemble):
+def run_trial(c, program, data):
+    mod = MODULE[type(c)]
+    try:
+        wave = capture(mod, c, program, data)
+        reasons, missing = judge(mod, c, wave)
+        return True, " / ".join(reasons), missing, responses(mod, c, wave)
+    except (Exception, SystemExit) as exc:
+        return False, f"{type(exc).__name__}: {exc}".replace(str(ROOT), "."), [], {}
+
+
+def maxima(worst, measurements):
+    for key, value in measurements.items():
+        worst[key] = max(value, worst.get(key, 0))
+
+
+def run_scene(mod, c, build=assemble, *, quick=False, pool=None):
     role, defines = settings(mod, c)
+    cases = list(trials(mod, c, quick))
     row = dict(name=c.name, grade=c.grade, role=role, defines=defines, status="FAIL",
-               reason="", executed=False, words=None, worst_ps={}, unmeasured=[])
+               reason="", executed=False, words=None, worst_ps={}, unmeasured=[],
+               silicon_only=sorted(exercised(mod, c) & SILICON), first_failure=None,
+               trials=len(cases), failed_trials=0, executed_trials=0)
     try:
         if mod is uart and (c.bits != 8 or c.stop not in (1, 2)):
             raise ValueError("UART firmware contract only supports eight data bits and 1 or 2 stops")
         program, data = build(ROOT / "fw" / (role + ".s"), **defines)
         row["words"] = size(program, data)
-        wave = capture(mod, c, program, data)
-        reasons, row["unmeasured"] = judge(mod, c, wave)
-        row["executed"] = True
-        row["worst_ps"] = responses(mod, c, wave)
-        if reasons:
-            row["reason"] = " / ".join(reasons)
-        else:
-            row["status"] = "PASS"
+        # Ordered map makes the first counterexample independent of worker speed.
+        dispatch = pool.map if pool else map
+        results = dispatch(run_trial, cases, repeat(program), repeat(data))
+        missing = set()
+        for case, (executed, reason, absent, times) in zip(cases, results, strict=True):
+            row["executed_trials"] += executed
+            maxima(row["worst_ps"], times)
+            missing.update(absent)
+            if reason:
+                row["failed_trials"] += 1
+                if row["first_failure"] is None:
+                    row["first_failure"] = dict(phase_ps=case.phase, offset_ps=case.phase-c.phase,
+                                                seed=case.seed)
+                    row["reason"] = reason
+        row["executed"] = row["executed_trials"] == len(cases)
+        row["unmeasured"] = sorted(missing)
+        if not row["failed_trials"]:
+            row["status"] = "SILICON_ONLY" if row["silicon_only"] else "PASS"
     except (Exception, SystemExit) as exc:
         row["reason"] = f"{type(exc).__name__}: {exc}".replace(str(ROOT), ".")
     return row
 
 
-def summarize(rows, required):
+def summarize(rows, required, quick=False):
     roles = {}
     completed = set()
     for r in rows:
         role = roles.setdefault(r["role"], dict(max_words=None, worst_ps={}))
         if r["words"] is not None:
             role["max_words"] = max(role["max_words"] or 0, r["words"])
-        for k, v in r["worst_ps"].items():
-            role["worst_ps"][k] = max(v, role["worst_ps"].get(k, 0))
+        maxima(role["worst_ps"], r["worst_ps"])
         if r["executed"]:
             completed.add(r["name"])
+    silicon = sorted({i for row in rows for i in row["silicon_only"]})
     return dict(scenes=rows, roles=roles, executed=len(completed),
+                mode="한 위상" if quick else "위상 훑기",
+                silicon_only=silicon, silicon_count=len(silicon), silicon_label=SILICON_LABEL,
+                trials=sum(r["trials"] for r in rows),
+                executed_trials=sum(r["executed_trials"] for r in rows),
+                failed_trials=sum(r["failed_trials"] for r in rows),
                 failed=sum(r["status"] == "FAIL" for r in rows),
                 missing_required=sorted(set(required) - completed))
 
@@ -294,25 +365,38 @@ def main(argv=None):
     parser.add_argument("prefix", nargs="*")
     parser.add_argument("--grade", choices=(REQUIRED, RECOMMENDED, LIMIT, OPTIONAL))
     parser.add_argument("--json", action="store_true")
+    parser.add_argument("--quick", action="store_true", help="one original phase and seed per scene")
+    parser.add_argument("--jobs", type=int, help="worker processes (1 for serial execution)")
     args = parser.parse_args(argv)
+    if args.jobs is not None and args.jobs < 1:
+        parser.error("--jobs must be positive")
+    jobs = args.jobs or (1 if args.quick else min(os.cpu_count() or 1, 12))
     required = set(Path(__file__).with_name("required.txt").read_text(encoding="utf8").splitlines())
     rows = []
-    for mod, c in scenes():
-        if c.grade == REQUIRED:
-            required.add(c.name)
-        if args.grade and c.grade != args.grade or args.prefix and not c.name.startswith(tuple(args.prefix)):
-            continue
-        row = run_scene(mod, c)
-        rows.append(row)
-        if not args.json:
-            print(row["status"], c.name, row["reason"], flush=True)
-    report = summarize(rows, required)
+    if not args.json:
+        print("한 위상" if args.quick else "위상 훑기", flush=True)
+    with (ProcessPoolExecutor(jobs) if jobs > 1 else nullcontext()) as pool:
+        for mod, c in scenes():
+            if c.grade == REQUIRED:
+                required.add(c.name)
+            if args.grade and c.grade != args.grade or args.prefix and not c.name.startswith(tuple(args.prefix)):
+                continue
+            row = run_scene(mod, c, quick=args.quick, pool=pool)
+            rows.append(row)
+            if not args.json:
+                first = row["first_failure"]
+                detail = f"phase={first['phase_ps']}ps seed={first['seed']}" if first else ""
+                print(row["status"], c.name, f"failed {row['failed_trials']}/{row['trials']}",
+                      detail, row["reason"], flush=True)
+    report = summarize(rows, required, args.quick)
     if args.json:
         print(json.dumps(report, sort_keys=True))
     else:
         for name, role in report["roles"].items():
             print(name, "max non-padding words", role["max_words"], "worst ps", role["worst_ps"])
         print("executed", report["executed"], "failed", report["failed"])
+        print("trials", report["executed_trials"], "of", report["trials"], "failed", report["failed_trials"])
+        print(SILICON_LABEL, report["silicon_count"], *report["silicon_only"])
         print("missing required", len(report["missing_required"]), *report["missing_required"])
     return int(not report["executed"] or bool(report["failed"] or report["missing_required"]))
 

@@ -29,6 +29,13 @@ def two_bytes(*args, **kwargs):
                  0x50000002, 0x0e04024e, 0x90310000, 0xa2450200, 0xa2450200)
 
 
+def slot_sensitive(*args, **kwargs):
+    # BANY r0, 16, 10 hangs if IN NOW moves from clock 2127 to 2131.
+    program, data = two_bytes()
+    program[5:10] = [0x7804400a] + program[5:9]
+    return program, data
+
+
 class BoardTest(unittest.TestCase):
     def test_clock_no_cumulative_rounding(self):
         self.assertEqual([tick(i) for i in (0, 1, 2, 3, 60, 60000000)],
@@ -57,13 +64,38 @@ class BoardTest(unittest.TestCase):
             b.run(tick(first+1))
             self.assertEqual((m.level, m.sync), (4, 0))
             self.assertEqual(m.now, first+1)
-        for seed, first in [(1, 2), (0, 3)]:
+        for seed in (1, 0):
             m = Model(*image())
             b = Board(uart, uart.Config(seed=seed), m)
             b.sim.drive("peer", "rx", 1)
             b.sim.after(11667, b.sim.drive, "peer", "rx", 0)
-            b.run(tick(first+2))
+            b.run(tick(4))
             self.assertEqual(m.level, 0)
+
+    def test_only_last_nanosecond_can_resolve_late(self):
+        # Edge 1 is at 16666 ps. Seed 0 delays the first eligible sample.
+        for t, expected in [(1000, 0), (10666, 0), (10667, 4), (11666, 4)]:
+            b = Board(uart, uart.Config(seed=0), Model(*image()))
+            b.sim.drive("peer", "rx", 1)
+            b.sim.after(t, b.sim.drive, "peer", "rx", 0)
+            b.run(tick(2))
+            self.assertEqual(b.model.sync, expected, t)
+
+    def test_49ns_pulse_cannot_grow_to_four_clocks(self):
+        class Recorder(Model):
+            def step(self, *args):
+                result = super().step(*args)
+                levels.append(self.level)
+                return result
+        for start in (1000, 10666, 11000, 11666, 11667):
+            for seed in (0, 1):
+                levels = []
+                b = Board(uart, uart.Config(seed=seed), Recorder(*image()))
+                b.sim.drive("peer", "rx", 1)
+                b.sim.after(start, b.sim.drive, "peer", "rx", 0)
+                b.sim.after(start+49000, b.sim.drive, "peer", "rx", 1)
+                b.run(tick(9))
+                self.assertIn(levels[1:].count(0), (2, 3))
 
     def test_go_miso_and_uo_mapping(self):
         m = Model(*image(0x50000000, 0x60003801))
@@ -120,7 +152,7 @@ class BoardTest(unittest.TestCase):
         w = capture(uart, c, *two_bytes())
         self.assertEqual(w.events("tx"), [(0, 1), (12088333, 0), (21088333, 1),
                                           (22088333, 0), (31088333, 1)])
-        row = run_scene(uart, c, two_bytes)
+        row = run_scene(uart, c, two_bytes, quick=True)
         self.assertEqual((row["status"], row["words"]), ("PASS", 9))
         self.assertEqual(row["worst_ps"], {"rx_start_to_tx_start": 10088333})
 
@@ -175,7 +207,7 @@ class RunnerTest(unittest.TestCase):
             self.assertEqual(path.parts[-2:], ("fw", "i2c_target.s"))
             self.assertEqual(defines, dict(ADDR=82, RATE=400000))
             return image()
-        row = run_scene(i2c, i2c.Config(op="other"), build)
+        row = run_scene(i2c, i2c.Config(op="other"), build, quick=True)
         self.assertEqual(row["status"], "PASS", row)
 
     def test_malformed_image_and_missing_assembler(self):
@@ -193,7 +225,7 @@ class RunnerTest(unittest.TestCase):
         def peer(s, c):
             s.after(1000, int, "not-an-integer")
         with patch.object(spi, "peer", peer):
-            row = run_scene(spi, spi.Config(), idle)
+            row = run_scene(spi, spi.Config(), idle, quick=True)
         self.assertEqual(row["status"], "FAIL")
         self.assertIn("ValueError", row["reason"])
 
@@ -201,17 +233,18 @@ class RunnerTest(unittest.TestCase):
         reasons, missing = fw.judge(uart, uart.Config(), Wave())
         self.assertTrue(reasons)
         self.assertIn("U-7", missing)
-        row = run_scene(i2c, i2c.Config(op="sweep"), idle)
-        self.assertIn("I-34", row["unmeasured"])
+        row = run_scene(i2c, i2c.Config(op="sweep"), idle, quick=True)
+        self.assertIn("I-34", row["silicon_only"])
+        self.assertNotIn("I-34", row["unmeasured"])
         self.assertEqual(row["status"], "FAIL")
-        row = run_scene(uart, uart.Config(fault="frame"), idle)
+        row = run_scene(uart, uart.Config(fault="frame"), idle, quick=True)
         self.assertEqual(row["status"], "FAIL")
         self.assertIn("echo count", row["reason"])
 
     def test_grade_name_and_zero_exit_guard(self):
         c = uart.Config(name="uart.example", words=(0, 0))
         cases = [(uart, c), (uart, replace(c, name="uart.other", grade="optional"))]
-        rows = [run_scene(mod, case, two_bytes) for mod, case in cases]
+        rows = [run_scene(mod, case, two_bytes, quick=True) for mod, case in cases]
         with (patch.object(fw, "scenes", return_value=cases),
               patch.object(fw, "run_scene", return_value=rows[0]),
               patch.object(fw.Path, "read_text", return_value=c.name)):
@@ -219,15 +252,100 @@ class RunnerTest(unittest.TestCase):
                                       (["none"], 1, 0), (["--grade", "limit"], 1, 0)]:
                 out = StringIO()
                 with redirect_stdout(out):
-                    self.assertEqual(fw.main(argv+["--json"]), code)
+                    self.assertEqual(fw.main(argv+["--json", "--quick"]), code)
                 report = json.loads(out.getvalue())
+                self.assertEqual((report["mode"], report["silicon_count"]), ("한 위상", 0))
                 self.assertEqual(report["executed"], count)
                 self.assertEqual(report["missing_required"], [] if count else [c.name])
 
     def test_manifest_unselected_and_incomplete_required(self):
-        row = run_scene(uart, uart.Config(words=(0, 0)), two_bytes)
+        row = run_scene(uart, uart.Config(words=(0, 0)), two_bytes, quick=True)
         report = fw.summarize([row, dict(row, name="other", executed=False, status="FAIL")],
                               ["uart.echo", "other", "unselected"])
         self.assertEqual(report["missing_required"], ["other", "unselected"])
         self.assertEqual((report["executed"], report["failed"]), (1, 1))
         self.assertEqual(report["roles"]["uart"]["max_words"], 9)
+
+
+class SweepTest(unittest.TestCase):
+    def test_all_required_grids_and_setup_windows(self):
+        for mod, c in fw.scenes():
+            if c.grade != REQUIRED:
+                continue
+            with self.subTest(scene=c.name):
+                cases = list(fw.trials(mod, c, False))
+                self.assertEqual(len(cases), 40)
+                grid = {c.phase + i*1000000//240 for i in range(16)}
+                for seed in (c.seed, c.seed+1):
+                    phases = {v.phase for v in cases if v.seed == seed}
+                    self.assertTrue(grid <= phases)
+                    # Inspect actual peer events, including I2C bus slew.
+                    slots = set()
+                    for v in cases:
+                        if v.seed != seed or v.phase in grid:
+                            continue
+                        s = i2c.bus(v) if mod is i2c else fw.Sim(seed)
+                        mod.peer(s, v)
+                        pin = ("rx" if mod is uart else "go" if v.role == "controller"
+                               else "cs" if mod is spi else "sda")
+                        while not s.wave.edges(pin):
+                            self.assertIsNotNone(s.next_time)
+                            s.run(s.next_time)
+                        arrival = s.wave.edges(pin)[0] + 5000
+                        n = fw.ceiling(arrival)
+                        self.assertEqual(tick(n) - arrival, 500)
+                        slots.add(n % 4)
+                    self.assertEqual(slots, {0, 1, 2, 3})
+
+    def test_quick_misses_slot_bug_and_sweep_reports_first_failure(self):
+        c = uart.Config(words=(0, 0))
+        fast = run_scene(uart, c, slot_sensitive, quick=True)
+        self.assertEqual((fast["status"], fast["trials"]), ("PASS", 1))
+        row = run_scene(uart, c, slot_sensitive)
+        self.assertEqual((row["status"], row["failed_trials"], row["executed_trials"]),
+                         ("FAIL", 23, 40))
+        self.assertEqual(row["first_failure"], dict(phase_ps=27833, offset_ps=27833, seed=0))
+        self.assertIn("echo count", row["reason"])
+        replay = replace(c, phase=27833, seed=0)
+        self.assertEqual(run_scene(uart, replay, slot_sensitive, quick=True)["reason"], row["reason"])
+        self.assertEqual(run_scene(uart, replace(replay, seed=1), slot_sensitive,
+                                   quick=True)["status"], "PASS")
+
+    def test_worst_is_across_all_phases_even_after_failure(self):
+        c = uart.Config(words=(0, 0))
+        row = run_scene(uart, c, two_bytes)
+        self.assertEqual((row["status"], row["worst_ps"]["rx_start_to_tx_start"]),
+                         ("PASS", 10127167))
+        cases = [(False, "peer", [], {}), (True, "", [], {"delay": 77}),
+                 (True, "timing", [], {"delay": 88})] + [(True, "", [], {"delay": 3})]*37
+        with patch.object(fw, "run_trial", side_effect=cases):
+            row = run_scene(uart, c, idle)
+        self.assertEqual((row["failed_trials"], row["executed_trials"], row["reason"]), (2, 39, "peer"))
+        self.assertEqual(row["worst_ps"], {"delay": 88})
+        self.assertFalse(row["executed"])
+
+    def test_silicon_items_distinct_from_pass_fail_and_not_run(self):
+        c = next(c for _, c in fw.scenes() if c.name == "i2c.electrical")
+        s = i2c.bus(c)
+        i2c.peer(s, c)
+        i2c.Memory(s, c, "dut", 50000)
+        with patch.object(fw, "capture", return_value=s.run()):
+            row = run_scene(i2c, c, idle, quick=True)
+        self.assertEqual((row["status"], row["executed"], row["unmeasured"]),
+                         ("SILICON_ONLY", True, []))
+        self.assertEqual(row["silicon_only"], [f"I-{i}" for i in range(34, 42)])
+        with (patch.object(fw, "scenes", return_value=[(i2c, c)]),
+              patch.object(fw, "run_scene", return_value=row),
+              patch.object(fw.Path, "read_text", return_value=c.name)):
+            out = StringIO()
+            with redirect_stdout(out):
+                self.assertEqual(fw.main(["--quick"]), 0)
+            self.assertIn("실리콘에서만 잴 수 있음 8", out.getvalue())
+            self.assertIn("한 위상", out.getvalue())
+            self.assertNotIn("PASS", out.getvalue())
+            out = StringIO()
+            with redirect_stdout(out):
+                self.assertEqual(fw.main(["--json", "--jobs", "1"]), 0)
+            report = json.loads(out.getvalue())
+            self.assertEqual((report["silicon_count"], report["failed"], report["missing_required"]),
+                             (8, 0, []))
