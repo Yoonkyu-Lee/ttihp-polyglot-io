@@ -23,7 +23,7 @@ PUT GET SCHED CLR tx_timer tx_edge tx_early rx_timer rx_edge tx_msb tx_lsb rx_ms
 tx_fall tx_rise tx_both2 tx_both3 rx_fall rx_rise rx_both2 rx_both3
 tx_shift tx_load tx_empty rx_sample rx_complete rx_overflow false_start
 gate_close gate_reopen closed_put abort_put abort_sched owner_conflict thread_blocked
-owed_load owed_back schedule_wrap
+owed_load owed_back owed_expired schedule_wrap rx_gate_abort
 schedule_low schedule_high schedule_release schedule_over_shift
 put_load put_edge put_delayed get_empty_sample get_full_sample
 close_put close_sched replace_due reset_shift reset_due reset_sample
@@ -179,6 +179,11 @@ def directed():
     for back in (False, True):
         yield scenario("back" if back else "owed", tx + [put(2, 1)] + read,
                        [(11, 1), (12 if back else 14, 0), (18, 1)])
+    yield scenario("expired_owed", tx + [put(1, 1)] + read, [(9, 1), (10, 0), (18, 1)])
+    yield scenario("rx_gate", [cfg(6, 0x1062), cfg(5, 0xa801), NOP, FLAGS, out(0),
+                               GET, out(0)] + read,
+                   [(2, 4), (9, 7), (10, 4), (11, 0), (12, 4),
+                    (13, 5), (14, 4), (22, 7)])
     yield scenario("early", [cfg(6, 1024), cfg(4, 0xe801), put(3, 5), CLEAR] + read,
                    [(13, 1), (14, 0), (15, 1), (16, 0), (19, 1)])
     yield scenario("clear_udf", tx + [CLEAR] + read, [(11, 1)])
@@ -208,6 +213,12 @@ def directed():
     yield scenario("schedule", timer + [sched(15, 1), sched(20, 0), put(2, 1),
                                         sched(30, 1), sched(28, 2)] + read)
     yield scenario("reset_tx", timer + [sched(19, 1), put(4, 8), RESET_TX] + read)
+    yield scenario("shift_reset", timer + [put(4, 8), RESET_TX] + read)
+    yield scenario("due_reset", timer + [sched(15, 1), RESET_TX] + read)
+    yield scenario("tx_period", [cfg(6, 1024), cfg(7, 2), cfg(4, 0xc000),
+                                 put(4, 10), put(3, 6), FLAGS, out(0)] + read)
+    yield scenario("rx_period", [cfg(6, 0x2000), cfg(8, 4), cfg(5, 0xc801), GET, out(0)] + read,
+                   [(13, 1), (16, 3), (17, 1), (21, 3), (22, 1), (26, 3), (27, 1)])
     # TIME reaches 32767 first. Set a second deadline without crossing the signed half range.
     yield scenario("wrap", timer + [mov(7, 32767), wait(0, index=24),
                                     mov(7, 65520), wait(0, index=24), sched(2, 1)] + read,
@@ -321,6 +332,8 @@ class Observed(Model):
         clearing = name == "CLR" and arg & 8
         if closing:
             h["gate_close"] += 1
+            if p.count or p.receiving:
+                h["rx_gate_abort"] += 1
             if not p.tx & 0x8000:
                 h["off_close"] += 1
             if name == "PUT" and p.full:
@@ -388,6 +401,8 @@ class Observed(Model):
                         h["tx_early"] += 1
                 if p.owed and edges & mask and back:
                     h["owed_back"] += 1
+                    if not p.full:
+                        h["owed_expired"] += 1
                 if shift:
                     h["tx_shift"] += 1
                 if ask and not p.full and external:
