@@ -225,17 +225,22 @@ class FirmwareTest(unittest.TestCase):
     def test_every_setting(self):
         modes = [dict(MODE=m, LSB=b) for m in range(4) for b in (0, 1)]
         settings = {
-            "uart.s": [dict(BAUD=b, PARITY=p, STOP=s) for b in (9600, 115200, 921600, 1000000)
-                       for p in range(3) for s in (1, 2)],
-            "spi_target.s": modes,
-            "spi_controller.s": [m | dict(RATE=r) for m in modes for r in (1000000, 3000000, 12000000)],
-            "i2c_target.s": [dict(ADDR=0x50, RATE=r) for r in (100000, 400000)],
-            "i2c_controller.s": [dict(ADDR=0x50, RATE=r) for r in (100000, 400000)],
+            "uart": [dict(BAUD=b, PARITY=p, STOP=s) for b in (9600, 115200, 921600, 1000000)
+                     for p in range(3) for s in (1, 2)],
+            "spi_target": modes,
+            "spi_controller": [m | dict(RATE=r) for m in modes for r in (1000000, 3000000, 12000000)],
+            "i2c_target": [dict(ADDR=0x50, RATE=r) for r in (100000, 400000)],
+            "i2c_controller": [dict(ADDR=0x50, RATE=r) | own for r in (100000, 400000)
+                               for own in ({}, {"OWN": 0x42})],
         }
+        settings |= {name + "_port": settings[name] for name in ("uart", "spi_target", "spi_controller")}
+        folder = os.path.dirname(os.path.abspath(__file__))
+        self.assertEqual({name + ".s" for name in settings},
+                         {name for name in os.listdir(folder) if name.endswith(".s")})
         for name, choices in settings.items():
             for defines in choices:
                 with self.subTest(name, **defines):
-                    assemble(os.path.join(os.path.dirname(os.path.abspath(__file__)), name), **defines)
+                    assemble(os.path.join(folder, name + ".s"), **defines)
 
 
 if __name__ == "__main__":
