@@ -31,6 +31,11 @@ jobs:
           # make will return success even if the tests fail, so check results.xml for failed tests
           python -m cocotb_tools.check_results results.xml
 
+      - name: Test the checkers
+        run: |
+          python -m unittest discover -s test -p "*_test.py"
+          python -m unittest discover -s exam -p "*_test.py"
+
       - name: Test Summary
         uses: test-summary/action@v2.6
         with:
