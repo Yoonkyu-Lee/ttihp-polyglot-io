@@ -190,6 +190,25 @@ class BoardTest(unittest.TestCase):
 
 
 class RunnerTest(unittest.TestCase):
+    def test_own_only_for_controller_arbitration_at_own_address(self):
+        for mod, c in fw.scenes():
+            defines = settings(mod, c)[1]
+            if c.name in ("i2c.controller.100.own", "i2c.controller.400.own"):
+                self.assertEqual(defines["OWN"], c.own)
+            else:
+                self.assertNotIn("OWN", defines)
+        c = i2c.Config(role="controller", race="own", own=0x31)
+        self.assertEqual(settings(i2c, c)[1]["OWN"], 0x31)
+
+    def test_port_variant_fallback_and_assembly(self):
+        for exists, name in [(True, "uart_port.s"), (False, "uart.s")]:
+            with patch.object(fw.Path, "is_file", return_value=exists):
+                self.assertEqual(fw.source("uart", None).name, "uart.s")
+                with patch.object(fw, "assemble", wraps=two_bytes) as build:
+                    row = run_scene(uart, uart.Config(words=(0, 0)), build, quick=True, variant="port")
+                    self.assertEqual(build.call_args.args[0].name, name)
+                    self.assertEqual((row["source"], row["status"]), (name, "PASS"))
+
     def test_contract(self):
         for mod, c, expected in [
             (uart, uart.Config(baud=9600, parity="O", stop=2),

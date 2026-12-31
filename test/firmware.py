@@ -50,7 +50,16 @@ def settings(mod, c):
         if c.role == "controller":
             defines["RATE"] = c.hz
         return "spi_" + c.role, defines
-    return "i2c_" + c.role, dict(ADDR=c.address, RATE=c.khz * 1000)
+    defines = dict(ADDR=c.address, RATE=c.khz * 1000)
+    if c.role == "controller" and c.race == "own":
+        defines["OWN"] = c.own
+    return "i2c_" + c.role, defines
+
+
+def source(role, variant):
+    path = ROOT / "fw" / (role + ".s")
+    port = path.with_name(role + "_port.s")
+    return port if variant == "port" and port.is_file() else path
 
 
 def assemble(path, **defines):
@@ -304,7 +313,7 @@ def maxima(worst, measurements):
         worst[key] = max(value, worst.get(key, 0))
 
 
-def run_scene(mod, c, build=assemble, *, quick=False, pool=None):
+def run_scene(mod, c, build=assemble, *, quick=False, pool=None, variant=None):
     role, defines = settings(mod, c)
     cases = list(trials(mod, c, quick))
     row = dict(name=c.name, grade=c.grade, role=role, defines=defines, status="FAIL",
@@ -314,7 +323,9 @@ def run_scene(mod, c, build=assemble, *, quick=False, pool=None):
     try:
         if mod is uart and (c.bits != 8 or c.stop not in (1, 2)):
             raise ValueError("UART firmware contract only supports eight data bits and 1 or 2 stops")
-        program, data = build(ROOT / "fw" / (role + ".s"), **defines)
+        path = source(role, variant)
+        row["source"] = path.name
+        program, data = build(path, **defines)
         row["words"] = size(program, data)
         # Ordered map makes the first counterexample independent of worker speed.
         dispatch = pool.map if pool else map
@@ -365,6 +376,7 @@ def main(argv=None):
     parser.add_argument("prefix", nargs="*")
     parser.add_argument("--grade", choices=(REQUIRED, RECOMMENDED, LIMIT, OPTIONAL))
     parser.add_argument("--json", action="store_true")
+    parser.add_argument("--variant", choices=("port",), help="prefer the role's _port.s when present")
     parser.add_argument("--quick", action="store_true", help="one original phase and seed per scene")
     parser.add_argument("--jobs", type=int, help="worker processes (1 for serial execution)")
     args = parser.parse_args(argv)
@@ -381,7 +393,7 @@ def main(argv=None):
                 required.add(c.name)
             if args.grade and c.grade != args.grade or args.prefix and not c.name.startswith(tuple(args.prefix)):
                 continue
-            row = run_scene(mod, c, quick=args.quick, pool=pool)
+            row = run_scene(mod, c, quick=args.quick, pool=pool, variant=args.variant)
             rows.append(row)
             if not args.json:
                 first = row["first_failure"]
