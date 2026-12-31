@@ -36,7 +36,7 @@ After reset every `uio` pin is released and every `uo` pin is 1. Driving a pin s
 
 **Open drain.** On a `uio` pin set to open drain, writing 1 releases the pin, whoever writes it. Changing the setting does not change the pin until it is written again.
 
-**Ownership.** The owner of a pin is the lowest-numbered port whose transmitter is enabled and whose output index is that pin. Only the owner changes an owned pin; writes by threads and other ports do nothing. A pin keeps its level and direction when its owner changes.
+**Ownership.** The owner of a pin is the lowest-numbered port whose transmitter is enabled and whose output index is that pin. Only the owner changes an owned pin; writes by threads and other ports do nothing. A port changes no other pin, so a port whose transmitter is off never releases one. A pin keeps its level and direction when its owner changes.
 
 **Edges.** A pin shows an edge in clock n when its level differs from its level in clock n - 1. The filter of a `ui` or `uio` pin with length f works on the synchronized pad `s`:
 
@@ -161,10 +161,10 @@ if not open:              active = 0; count = 0
 **Same clock.** Only one thread executes in a clock, so port instructions never meet each other. Against the port's own events in clock n:
 
 - `PUT` and `GET` look at `TXE`, `RXF` and `ABT` at the start of the clock. A word put in clock n can be loaded from clock n + 1 on.
-- `PUT` or `SCHED` in the clock of a closing gate is discarded.
+- A `PUT` or `SCHED` that would take effect in the clock of a closing gate is discarded. A `PUT` that finds `TXE` 0 repeats as usual and meets `ABT` in its next slot.
 - A schedule that is due in the clock of a new `SCHED` still happens; the new one counts from clock n + 1 on.
-- A reset of a side wins over all other changes of that side in that clock, including a shifted or scheduled bit. A closing gate still releases the pin, and still sets `ABT` unless the reset came from writing `CTL`.
-- With `CLR` arg[3], an event that sets a flag wins.
+- A reset of a side wins over all other changes of that side in that clock, including a shifted or scheduled bit. A gate that is not open still releases the pin, and a closing gate still sets `ABT` unless the reset came from writing `CTL`.
+- With `CLR` arg[3], an event that sets a flag wins, unless the same `CLR` resets that side.
 
 ## Exact clocks
 
@@ -187,4 +187,4 @@ So, without a filter, an external edge reaches a port output after 2 to 3 clocks
 
 `rst_n` low resets everything except the memories and registers. Hold it, and `ui7`, for at least 8 clocks, and keep `ui7` for 4 clocks after it. If `ui7` is 0 when reset ends, thread t starts at address 256t. The memories are undefined after power-up, so the first reset must have `ui7` = 1.
 
-If `ui7` is 1 when reset ends, the threads stay stopped and the chip loads: each rising edge of `ui1` shifts in `ui0`, msb first, 32 bits per word. Words 0-1023 go to program memory, words 1024-2047 to data memory (low 16 bits). Loading may stop after any word. Hold `ui0` from 1 clock before to 2 clocks after the edge, and `ui1` high and low for at least 2 clocks each. Then reset again with `ui7` = 0. After reset all pins, including `ui0`, `ui1` and `ui7`, belong to the firmware.
+If `ui7` is 1 when reset ends, the threads stay stopped and the chip loads: each rising edge of `ui1` shifts in `ui0`, msb first, 32 bits per word. Words 0-1023 go to program memory, words 1024-2047 to data memory (low 16 bits). Loading may stop after any word; word 2048 would be word 0 again. Hold `ui0` from 1 clock before to 2 clocks after the edge, and `ui1` high and low for at least 2 clocks each. Then reset again with `ui7` = 0. After reset all pins, including `ui0`, `ui1` and `ui7`, belong to the firmware.
