@@ -288,7 +288,7 @@ def fits(group, candidate, setup):
     limits, floors = setup["limits"], setup["floors"]
     response = candidate["fastest_response_ns"]  # None when the chip never answers an input
     answers = (response is not None and candidate["inputs"] + candidate["bidirectional"] > 0
-               and candidate["fastest_response_between"].strip().lower() != "none")
+               and candidate["fastest_response_between"].strip().lower() not in ("", "none"))
     return (
         all(candidate[pins] <= limits[pins] for pins in ("inputs", "outputs", "bidirectional"))
         and (response is None or response >= limits["min_response_ns"])

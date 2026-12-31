@@ -68,7 +68,7 @@ class Draw(unittest.TestCase):
                        {"fastest_toggle_mhz": 0.0001}, {"fastest_response_ns": 2000000},
                        {"fastest_response_ns": None}, {"shortest_pulse_ns": 19}, {"shortest_pulse_ns": 501},
                        {"out_of_scope": ["x" * exam.CANDIDATE_SIZE]}, {"inputs": 0}, {"outputs": 0},
-                       {"fastest_response_between": "None "}):
+                       {"fastest_response_between": "None "}, {"fastest_response_between": " "}):
             with self.subTest(change), self.assertRaisesRegex(exam.ExamError, "too few"):
                 exam.draw(questions(**change), SETUP)
 
