@@ -390,7 +390,7 @@ class Model:
             if closing:
                 p.abt = not reset & 16
                 p.full = p.scheduled = False
-            if p.tx & 0x8000 and (closing or not reset & 2):
+            if p.tx & 0x8000:
                 self._drive(p.output, RELEASE, p)
         else:
             if p.tx & 0x8000 and not reset & 2:
@@ -424,7 +424,7 @@ class Model:
                         self.program[self.load_address] = self.load_word
                     else:
                         self.data[self.load_address - 1024] = self.load_word & MASK
-                    self.load_address += 1
+                    self.load_address = (self.load_address + 1) & 2047
                     self.load_bits = self.load_word = 0
         elif self._warmup:
             self._warmup -= 1

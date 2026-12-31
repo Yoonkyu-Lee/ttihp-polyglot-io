@@ -43,6 +43,17 @@ def wait(act=0, index=25, level=1, pin=8, cancel=None):
 
 
 class ResetTest(unittest.TestCase):
+    def test_serial_word_2048_replaces_program_zero(self):
+        m = Model()
+        through(m, 3, 128)
+        for word in [0x12345678, 0x87654321] + [0]*2045 + [0xcafeabcd, 0xabcdef01]:
+            for k in reversed(range(32)):
+                b = word >> k & 1
+                for ui in (b, b | 2, b | 2, b):
+                    m.step(ui)
+        self.assertEqual((m.program[:2], m.data[1023], m.load_address),
+                         ([0xabcdef01, 0x87654321], 0xabcd, 1))
+
     def test_reset_outputs_config_preserves_registers_and_memory(self):
         m = chip(0x1005007a, wait(3), wait(3, pin=16), cfg(2, 0xffff), cfg(4, 0x8000))
         m.data[991] = 0x1234
@@ -369,6 +380,38 @@ class TransmitTest(unittest.TestCase):
 
 
 class GateTest(unittest.TestCase):
+    def test_closed_reset_releases_newly_owned_pin(self):
+        m = chip(cfg(6, 1024), cfg(4, 0x8000), put(4, 15), cfg(4, 0))
+        m.program[256:260] = [cfg(6, 0x460), cfg(4, 0x8000), NOP, CLR_TX]
+        self.assertEqual(through(m, 15)[1:], (1, 1))
+        self.assertEqual(m.step()[2], 0)
+        self.assertFalse(m.ports[1].abt)
+
+    def test_disabled_tx_never_releases_on_close_or_reset(self):
+        m = chip(cfg(6, 0x460), wait(4), CLR_TX)
+        through(m, 9, 1)
+        self.assertEqual(through(m, 12)[1:], (1, 1))
+        self.assertTrue(m.ports[0].abt)
+
+    def test_full_put_retries_on_close_then_sees_abort(self):
+        m = chip(cfg(6, 0x461), cfg(4, 0xa800), put(2, 3), put(1, 1))
+        through(m, 13, 2)
+        self.assertFalse(m.ports[0].txe)
+        through(m, 15)
+        self.assertEqual((m.pc[0], m.ports[0].flags), (3, 68))
+        through(m, 19, 2)
+        self.assertEqual((m.pc[0], m.ports[0].flags), (4, 68))
+
+    def test_clear_and_side_reset_override_only_that_sides_event(self):
+        # At 15 a rising edge would cause both UDF and OVF.
+        for arg, flags in [(9, 60), (11, 28), (13, 36), (15, 4)]:
+            m = chip(cfg(4, 0xa800), cfg(5, 0xa801), NOP, GET | arg << 22)
+            through(m, 10)
+            through(m, 12, 3)
+            m.step()
+            through(m, 15, 1)
+            self.assertEqual(m.ports[0].flags, flags)
+
     def test_initial_closed_wait_reopen_close_abort_clear(self):
         m = chip(cfg(6, 0x460), cfg(4, 0x8000), put(3, 7), sched(15, 0),
                  put(1, 1), sched(24, 1), CLR_FLAGS, put(1, 1))
