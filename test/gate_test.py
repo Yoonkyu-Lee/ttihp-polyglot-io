@@ -29,11 +29,11 @@ SDC = "create_clock -name clk -period 20.0000 [get_ports {clk}]\n"
 def good_metrics():
     metrics = {n: 0 for names in gate.ZERO_METRICS.values() for n in names}
     metrics["timing__unannotated_net__count"] = 3
-    for corner in CORNERS:
+    for suffix in ["", *("__corner:" + c for c in CORNERS)]:
         for names in gate.CORNER_ZERO_METRICS.values():
-            metrics.update({f"{n}__corner:{corner}": 0 for n in names})
+            metrics.update({n + suffix: 0 for n in names})
         for names, _ in gate.CORNER_SLACK_METRICS.values():
-            metrics.update({f"{n}__corner:{corner}": 1.5 for n in names})
+            metrics.update({n + suffix: 1.5 for n in names})
     return metrics
 
 
@@ -277,15 +277,15 @@ for _item, _names in gate.ZERO_METRICS.items():
         add_metric_test(_item, _name, "one", 1, "FAIL")
         add_metric_test(_item, _name, "missing", None, "MISSING")
 for _item, _names in gate.CORNER_ZERO_METRICS.items():
-    for _name in _names:
-        add_metric_test(_item, _name + SLOW, "one", 1, "FAIL")
-        add_metric_test(_item, _name + SLOW, "text", "0", "FAIL")
-        add_metric_test(_item, _name + SLOW, "missing", None, "MISSING")
+    for _name in (n + suffix for n in _names for suffix in ("", SLOW)):
+        add_metric_test(_item, _name, "one", 1, "FAIL")
+        add_metric_test(_item, _name, "text", "0", "FAIL")
+        add_metric_test(_item, _name, "missing", None, "MISSING")
 for _item, (_names, _) in gate.CORNER_SLACK_METRICS.items():
-    for _name in _names:
+    for _name in (n + suffix for n in _names for suffix in ("", SLOW)):
         for _label, _value in (("negative", -0.01), ("inf", float("inf")), ("1e30", 1e30), ("nan", float("nan"))):
-            add_metric_test(_item, _name + SLOW, _label, _value, "FAIL")
-        add_metric_test(_item, _name + SLOW, "missing", None, "MISSING")
+            add_metric_test(_item, _name, _label, _value, "FAIL")
+        add_metric_test(_item, _name, "missing", None, "MISSING")
 
 
 def case(name, body=""):

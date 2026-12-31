@@ -28,6 +28,11 @@ MAX_TILES = (8, 4)
 
 # Items whose metrics must all be exactly 0.
 ZERO_METRICS = {
+    "lint": ["design__lint_error__count", "design__lint_timing_construct__count"],
+    "synthesis_checks": ["synthesis__check_error__count"],
+    "inferred_latches": ["design__inferred_latch__count"],
+    "unmapped_cells": ["design__instance_unmapped__count"],
+    "flow_errors": ["flow__errors__count"],
     "route_drc": ["route__drc_errors"],
     "magic_drc": ["magic__drc_error__count"],
     "lvs": [
@@ -47,7 +52,7 @@ ZERO_METRICS = {
     "power_grid": ["design__power_grid_violation__count"],
     "disconnected_pins": ["design__critical_disconnected_pin__count"],
 }
-# Same, but per STA corner.
+# Same, but for every STA corner and the total, which also covers corners not in STA_CORNERS.
 CORNER_ZERO_METRICS = {
     "setup_violations": ["timing__setup_vio__count"],
     "hold_violations": ["timing__hold_vio__count"],
@@ -279,7 +284,10 @@ def run_chip(args):
     report.add("corners", *result)
 
     def per_corner(names):
-        return [(f"{n}[{c}]", f"{n}__corner:{c}") for n in names for c in corners]
+        if not corners:
+            return []
+        return [pair for n in names for pair in
+                [(f"{n}[total]", n), *((f"{n}[{c}]", f"{n}__corner:{c}") for c in corners)]]
 
     for item, names in CORNER_ZERO_METRICS.items():
         status, detail = judge_metrics(metrics, per_corner(names), judge_zero)
