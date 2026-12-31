@@ -1,7 +1,6 @@
 """Self-tests of the comparison harness, independent of the project RTL."""
 
 from collections import Counter
-from pathlib import Path
 import shutil
 import unittest
 
@@ -11,6 +10,20 @@ from stimulus import CORE, PORT, IDLE, core, directed
 
 
 class StimulusTest(unittest.TestCase):
+    def test_external_reset_assertion_and_release_each_take_one_clock(self):
+        code = IDLE.copy()
+        code[0] = 0x96338000  # WAIT ONE, drive UO0 LOW
+        trace = Trace(code, [0]*1024)
+        self.assertEqual(trace.model.now, 0)
+        self.assertEqual([trace.step(0, 0)[0] for _ in range(4)], [255, 255, 255, 254])
+        self.assertEqual(trace.step(0, 0, False)[0], 254)
+        self.assertEqual(trace.model.now, 5)
+        for _ in range(7):
+            self.assertEqual(trace.step(0, 0, False)[0], 255)
+        trace.step(0, 0, True)
+        self.assertEqual(trace.model.now, 0)
+        self.assertEqual([trace.step(0, 0)[0] for _ in range(4)], [255, 255, 255, 254])
+
     def test_all_events_observed_and_not_just_encoded(self):
         counts = Counter()
         for _, case in cases([1]):
@@ -32,7 +45,7 @@ class StimulusTest(unittest.TestCase):
         self.assertNotEqual(case.inputs, core(137).inputs)
         self.assertFalse(any(w >> 28 == 10 for w in case.program))
         hits = reference(case).model.hits
-        self.assertEqual(CORE - hits.keys(), {"loader_wrap"})
+        self.assertEqual(CORE - hits.keys(), {"loader_wrap", "reset_running"})
         self.assertEqual(PORT & hits.keys(), set())
 
     def test_recording_includes_boot_and_same_pin_inputs(self):
@@ -42,9 +55,9 @@ class StimulusTest(unittest.TestCase):
         plain = firmware.capture(firmware.uart, c, program, data)
         traced = firmware.capture(firmware.uart, c, program, data, trace)
         self.assertEqual(plain.lines, traced.lines)
-        self.assertEqual(len(trace.records)//6, 8 + 2000 + firmware.ceiling(traced.end))
-        self.assertEqual(trace.records[8*6+1], 4)
-        self.assertIn(0, trace.records[(2008+120)*6+1::6])
+        self.assertEqual(len(trace.records)//6, 9 + 2000 + firmware.ceiling(traced.end))
+        self.assertEqual(trace.records[9*6+1], 4)
+        self.assertIn(0, trace.records[(2009+120)*6+1::6])
 
     def test_unknown_bits_are_masked_only_on_reference_side(self):
         with scratch() as work:
@@ -94,12 +107,12 @@ endmodule
             trace.step(ui, 0)
         with scratch() as work:
             image = self.fixture(work, "assign uio_oe = 0;")
-            self.assertEqual(trace.compare(image, "idle", "regs"), 8)
+            self.assertEqual(trace.compare(image, "idle", "regs"), 9)
             image = self.fixture(work, "assign uio_oe = (ui_in == 55) ? 8'bx : 0;")
             with self.assertRaisesRegex(Mismatch, "clock=3 .*t=0 pc=0 insn=80040000.*RTL"):
                 trace.compare(image, "bad")
             image = self.fixture(work, "assign uio_oe = ui_in == 55;")
-            trace.records[11*6+4] = 1
+            trace.records[12*6+4] = 1
             with self.assertRaisesRegex(Mismatch, "RTL .*out=xxxxxxxx"):
                 trace.compare(image, "drive")
 

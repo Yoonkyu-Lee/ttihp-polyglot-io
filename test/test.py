@@ -9,7 +9,7 @@ import cocotb
 from cocotb.triggers import Timer
 
 from model import Model
-from stimulus import IDLE, mov, out, reset, serial
+from stimulus import IDLE, ResetSync, mov, out, reset, serial
 
 
 def check(dut, expected, n):
@@ -31,23 +31,25 @@ async def test_project(dut):
     code[:7] = [mov(0, 0x5a), out(0), 0x50000000, out(0, 0), out(0),
                 out(0, 2), 0x80040002]
     model = Model()
+    sync = ResetSync(model)
     run = ((n*37 & (127 if n < 4 else 255), n ^ 0xa5, True) for n in range(128))
     dut.ena.value = 1
     dut.clk.value = 0
     expected = None
-    low = checked = 0
-    for n, (ui, uio, rst) in enumerate(chain(serial(code), reset(), run, [(0, 0, True)])):
+    checked = 0
+    release = [(0, 0, True)]
+    clocks = chain(serial(code), reset(), release, run, reset(), release, [(0, 0, True)]*32)
+    for n, (ui, uio, rst) in enumerate(clocks):
         dut.rst_n.value = int(rst)
         dut.ui_in.value = ui
         dut.uio_in.value = uio
         await Timer(8, unit="ns")
         dut.clk.value = 1
         await Timer(1, unit="ns")
-        low = 0 if rst else low + 1
-        if expected is not None and (rst or low >= 8):
+        if n >= 7:
             check(dut, expected, n-1)
             checked += 1
-        expected = model.step(ui, uio, rst)
+        expected = sync.step(ui, uio, rst)
         await Timer(7, unit="ns")
         dut.clk.value = 0
     assert checked > 98000 and model.program[:769] == code

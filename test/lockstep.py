@@ -16,7 +16,7 @@ import sys
 from tempfile import TemporaryDirectory
 
 from model import Model
-from stimulus import CORE, PORT, Observed, core, directed, ports, reset, serial
+from stimulus import CORE, PORT, Observed, ResetSync, core, directed, ports, reset, serial
 
 TEST = Path(__file__).resolve().parent
 ROOT = TEST.parent
@@ -69,14 +69,15 @@ def compile_rtl(work, src=ROOT / "src", regs=None):
 
 def describe(trace, index, program, data, load):
     m = Model() if load else Model(program, data)
+    sync = ResetSync(m)
     for i in range(index):
         at = 6*i
-        m.step(trace[at+1], trace[at+2], trace[at])
+        sync.step(trace[at+1], trace[at+2], trace[at])
     rst, ui, uio, uo, oe, out = trace[6*index:6*index+6]
     t = (m.now-3) & 3
     pc = m.pc[t]
     word = m.program[pc]
-    op = "-" if not rst or m.loading or m._warmup or word is None else f"{word:08x}"
+    op = "-" if not sync.sample or m.loading or m._warmup or word is None else f"{word:08x}"
     return (f"clock={m.now} record={index} t={t} pc={pc} insn={op} "
             f"ui={ui:02x} uio={uio:02x} flags={m.ports[t].flags:02x} "
             f"model uo={uo:08b} oe={oe:08b} out={out:08b}")
@@ -105,6 +106,7 @@ class Trace:
         self.records = bytearray()
         cls = Observed if observe else Model
         self.model = cls([], []) if load else cls(program, data)
+        self.sync = ResetSync(self.model)
         if load:
             # Make wrap observable: only word 2048 supplies the first instruction.
             for values in serial(chain([program[0] ^ 1], program[1:], data, [program[0]])):
@@ -113,9 +115,10 @@ class Trace:
                 self.model.hits["loader_wrap"] += 1
         for values in reset():
             self.step(*values)
+        self.step(0, 0, True)
 
     def step(self, ui, uio, rst=True):
-        uo, out, oe = self.model.step(ui, uio, rst)
+        uo, out, oe = self.sync.step(ui, uio, rst)
         self.records.extend((rst, ui, uio, uo, oe, out & oe))
         return uo, out, oe
 
@@ -134,9 +137,9 @@ class Trace:
             if fail:
                 details = describe(self.records, int(fail[1]), self.program, self.data, self.load)
                 raise Mismatch(f"{context} {details} RTL {fail[2]}")
-            # The extra drain edge compares the last record. Each eight-edge
-            # reset interval omits seven rising edges while the DUT settles.
-            checked = cycles + 1 - (14 if self.load else 7)
+            # Ignore only the initial power-up interval. Compare subsequent
+            # resets including the sampled edge and both pipeline stages.
+            checked = cycles + 1 - 7
             if f"COMPLETE {cycles} {checked}" not in log.splitlines() or "ERROR:" in log:
                 raise RuntimeError(f"{context} incomplete RTL run: {log[-500:]}")
             check_words(work / "result.mem", self.model.data, 16, context)
@@ -149,6 +152,15 @@ class Trace:
 
 def reference(case):
     trace = Trace(case.program, case.data, case.serial, observe=True)
+    if case.restart:
+        for ui, uio in case.inputs[:253]:
+            trace.step(ui, uio)
+        running = trace.model.now > 0 and trace.model.uio_oe != 0
+        for values in reset():
+            trace.step(*values)
+        trace.step(0, 0, True)
+        if running and trace.model.now == 0:
+            trace.model.hits["reset_running"] += 1
     for ui, uio in case.inputs:
         trace.step(ui, uio)
     if case.serial and trace.model.program != case.program:
@@ -161,6 +173,7 @@ def cases(seeds, no_ports=False, include_serial=True):
         yield seed, core(seed)
         if not no_ports:
             yield seed, ports(seed)
+    yield seeds[0], core(seeds[0], restart=True)
     if not no_ports:
         for case in directed():
             yield seeds[0], case

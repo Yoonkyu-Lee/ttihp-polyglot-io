@@ -16,6 +16,7 @@ CFG = "FILTUI FILTUIO OD CANCEL TX RX CTL TPER RPER".split()
 CORE = set(ALU + COND + ACT + SOURCES + [
     "LD", "ST", "UIO", "OUT", "REL", "JMP", "link", "indirect", "reserved",
     "taken", "fallthrough", "wait_retry", "forward", "immediate", "register", "loader_wrap",
+    "reset_running",
 ])
 PORT = set(CFG + """
 PUT GET SCHED CLR tx_timer tx_edge tx_early rx_timer rx_edge tx_msb tx_lsb rx_msb rx_lsb
@@ -50,6 +51,18 @@ def reset():
         yield 0, 0, False
 
 
+class ResetSync:
+    """ISA Reset and loading: FF1 samples now, logical reset changes next clock."""
+
+    def __init__(self, model):
+        self.model = model
+        self.sample = False
+
+    def step(self, ui, uio, rst_n):
+        previous, self.sample = self.sample, rst_n
+        return self.model.step(ui, uio, previous)
+
+
 def cfg(arg, value):
     return 0xa0040000 | arg << 22 | value
 
@@ -81,9 +94,10 @@ class Case:
     data: list
     inputs: list
     serial: bool = False
+    restart: bool = False
 
 
-def core(seed, load=False):
+def core(seed, load=False, restart=False):
     rng = Random(seed)
     program = IDLE.copy()
     data = [rng.randrange(65536) for _ in range(1024)]
@@ -123,7 +137,7 @@ def core(seed, load=False):
         program[base:base+len(code)] = code
     inputs = [(rng.randrange(128 if n < 4 else 256) & ~4 | (4 if 925 <= n < 950 else 0),
                rng.randrange(256)) for n in range(1040)]
-    return Case("serial" if load else "core", program, data, inputs, load)
+    return Case("serial" if load else "restart" if restart else "core", program, data, inputs, load, restart)
 
 
 GET, CLEAR, RESET_TX, RESET_RX = 0xa0030000, 0xa2430000, 0xa0c30000, 0xa1430000

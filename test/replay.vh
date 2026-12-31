@@ -1,14 +1,13 @@
 // One record per clock. Inputs at edge n, observable results at edge n+1.
 `define PMEM user_project.pmem.i_SRAM_1P_behavioral_bm_bist.memory
 `define DMEM user_project.dmem.i_SRAM_1P_behavioral_bm_bist.memory
-integer trace_fd, cycles, i, read_count, reset_count, checked;
+integer trace_fd, cycles, i, read_count, checked;
 reg [47:0] record;
 reg [7:0] expected_uo, expected_oe, expected_out;
 
 initial begin
   clk = 0;
   ena = 1;
-  reset_count = 0;
   checked = 0;
   if (!$value$plusargs("cycles=%d", cycles) || cycles <= 0)
     $fatal(1, "empty trace");
@@ -26,8 +25,7 @@ initial begin
     end
     #8 clk = 1;
     #1;
-    reset_count = rst_n ? 0 : reset_count + 1;
-    if (i > 0 && (rst_n || reset_count >= 8)) begin
+    if (i >= 7) begin
       checked = checked + 1;
       if (uo_out !== expected_uo || uio_oe !== expected_oe ||
           (uio_out & expected_oe) !== expected_out) begin
