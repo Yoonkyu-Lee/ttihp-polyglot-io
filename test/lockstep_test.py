@@ -2,12 +2,14 @@
 
 from collections import Counter
 import shutil
+import subprocess
 import unittest
+from unittest.mock import patch
 
 import firmware
 import mutations
-from lockstep import (Mismatch, Trace, cases, check_words, compile_rtl, project, reference,
-                      retired_by_thread, scratch)
+from lockstep import (Mismatch, ReplayTimeout, Trace, cases, check_words, compile_rtl, project,
+                      reference, replay_timeout, retired_by_thread, scratch)
 from port_stimulus import gated, long_periods, port_races, port_restart, rx_config, words
 from stimulus import (BOUNDARIES, COND, CORE, IDLE, PORT, controls, core, directed, filters,
                       interleaved, mixed, pin_conditions, resize_filter, straight, wait)
@@ -172,6 +174,14 @@ class StimulusTest(unittest.TestCase):
         m = reference(words(42)).model
         self.assertEqual(m.data[:4], [0x8003, 0xc001]*2)
         self.assertEqual(m.data[8:12], [0x402, 0x4020]*2)
+
+    def test_timeout_scales_with_clocks_and_does_not_kill_a_mutant(self):
+        trace = Trace(IDLE, [0]*1024)
+        self.assertGreater(replay_timeout(500000), replay_timeout(1000))
+        with patch("lockstep.invoke", side_effect=subprocess.TimeoutExpired("vvp", 181)) as invoke:
+            with self.assertRaisesRegex(ReplayTimeout, "9 clocks exceeded 181s"):
+                trace.compare("image", "fixture")
+            self.assertEqual(invoke.call_args.kwargs["timeout"], replay_timeout(9))
 
     def test_core_only_random_seed_and_coverage(self):
         case = core(41)

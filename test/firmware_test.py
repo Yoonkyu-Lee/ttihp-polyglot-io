@@ -337,11 +337,25 @@ class SweepTest(unittest.TestCase):
                          ("PASS", 10127167))
         cases = [(False, "peer", [], {}, 0), (True, "", [], {"delay": 77}, 0),
                  (True, "timing", [], {"delay": 88}, 0)] + [(True, "", [], {"delay": 3}, 0)]*37
-        with patch.object(fw, "run_trial", side_effect=cases):
+        with patch.object(fw, "run_trial", side_effect=[fw.Trial(*args) for args in cases]):
             row = run_scene(uart, c, idle)
         self.assertEqual((row["failed_trials"], row["executed_trials"], row["reason"]), (2, 39, "peer"))
         self.assertEqual(row["worst_ps"], {"delay": 88})
         self.assertFalse(row["executed"])
+
+    def test_rtl_timeout_is_incomplete_not_a_mismatch(self):
+        from lockstep import Mismatch, ReplayTimeout, Trace
+        c = uart.Config(words=(0, 0))
+        for error, status, timeouts, mismatches in (
+                (ReplayTimeout("late"), "TIMEOUT", 1, 0), (Mismatch("bad pin"), "FAIL", 0, 1)):
+            with patch.object(Trace, "compare", side_effect=error), patch.object(fw, "capture"):
+                row = run_scene(uart, c, idle, quick=True, rtl="fixture")
+            report = fw.summarize([row], {c.name})
+            self.assertEqual(row["status"], status)
+            self.assertEqual(report["rtl_timeouts"], timeouts)
+            self.assertEqual(report["rtl_mismatches"], mismatches)
+            self.assertEqual(report["failed_trials"], mismatches)
+            self.assertEqual(report["missing_required"], [c.name])
 
     def test_silicon_items_distinct_from_pass_fail_and_not_run(self):
         c = next(c for _, c in fw.scenes() if c.name == "i2c.electrical")

@@ -31,6 +31,15 @@ class Mismatch(AssertionError):
     pass
 
 
+class ReplayTimeout(TimeoutError):
+    pass
+
+
+def replay_timeout(clocks):
+    # Budget for loaded workers, not a performance requirement on the DUT.
+    return 180 + (clocks+999)//1000
+
+
 def project(config=ROOT / "info.yaml"):
     text = config.read_text(encoding="utf8")
     top = re.search(r'(?m)^\s*top_module:\s*["\']?(\w+)', text).group(1)
@@ -153,7 +162,10 @@ class Trace:
                 for name, words in (("program", self.program), ("data", self.data)):
                     (work / (name+".hex")).write_text("".join(f"{x:x}\n" for x in words))
             (work / "trace.bin").write_bytes(self.records)
-            log = invoke(args, work)
+            try:
+                log = invoke(args, work, timeout=replay_timeout(cycles))
+            except subprocess.TimeoutExpired as error:
+                raise ReplayTimeout(f"{context} {cycles} clocks exceeded {error.timeout}s") from error
             fail = re.search(r"MISMATCH (\d+) (.*)", log)
             if fail:
                 details = describe(self.records, int(fail[1]), self.program, self.data, self.load)

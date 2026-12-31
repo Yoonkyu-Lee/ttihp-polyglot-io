@@ -7,7 +7,7 @@ the first synchronizer flop's optional late capture is injected here.
 import argparse
 from concurrent.futures import ProcessPoolExecutor
 from contextlib import ExitStack
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from itertools import repeat
 import json
 import os
@@ -299,19 +299,35 @@ def scenes():
             yield mod, c
 
 
+@dataclass
+class Trial:
+    executed: bool
+    reason: str
+    missing: list
+    times: dict
+    clocks: int
+    rtl_error: str = ""
+
+
 def run_trial(c, program, data, rtl=None):
     mod = MODULE[type(c)]
     try:
         trace = None
         if rtl:
-            from lockstep import REGS, Trace
+            from lockstep import Mismatch, REGS, ReplayTimeout, Trace
             trace = Trace(program, data)
         wave = capture(mod, c, program, data, trace)
         clocks = trace.compare(rtl, f"seed={c.seed} phase={c.phase} {c.name}", REGS) if rtl else 0
         reasons, missing = judge(mod, c, wave)
-        return True, " / ".join(reasons), missing, responses(mod, c, wave), clocks
+        return Trial(True, " / ".join(reasons), missing, responses(mod, c, wave), clocks)
     except (Exception, SystemExit) as exc:
-        return False, f"{type(exc).__name__}: {exc}".replace(str(ROOT), "."), [], {}, 0
+        kind = ""
+        if trace is not None:
+            if isinstance(exc, ReplayTimeout):
+                kind = "timeout"
+            elif isinstance(exc, Mismatch):
+                kind = "mismatch"
+        return Trial(False, f"{type(exc).__name__}: {exc}".replace(str(ROOT), "."), [], {}, 0, kind)
 
 
 def maxima(worst, measurements):
@@ -325,7 +341,8 @@ def run_scene(mod, c, build=assemble, *, quick=False, pool=None, variant=None, r
     row = dict(name=c.name, grade=c.grade, role=role, defines=defines, status="FAIL",
                reason="", executed=False, words=None, worst_ps={}, unmeasured=[],
                silicon_only=sorted(exercised(mod, c) & SILICON), first_failure=None,
-               trials=len(cases), failed_trials=0, executed_trials=0, rtl_clocks=0)
+               trials=len(cases), failed_trials=0, executed_trials=0, rtl_clocks=0,
+               rtl_timeouts=0, rtl_mismatches=0)
     try:
         if mod is uart and (c.bits != 8 or c.stop not in (1, 2)):
             raise ValueError("UART firmware contract only supports eight data bits and 1 or 2 stops")
@@ -337,20 +354,24 @@ def run_scene(mod, c, build=assemble, *, quick=False, pool=None, variant=None, r
         dispatch = pool.map if pool else map
         results = dispatch(run_trial, cases, repeat(program), repeat(data), repeat(rtl))
         missing = set()
-        for case, (executed, reason, absent, times, clocks) in zip(cases, results, strict=True):
-            row["rtl_clocks"] += clocks
-            row["executed_trials"] += executed
-            maxima(row["worst_ps"], times)
-            missing.update(absent)
-            if reason:
-                row["failed_trials"] += 1
+        for case, result in zip(cases, results, strict=True):
+            row["rtl_clocks"] += result.clocks
+            row["rtl_timeouts"] += result.rtl_error == "timeout"
+            row["rtl_mismatches"] += result.rtl_error == "mismatch"
+            row["executed_trials"] += result.executed
+            maxima(row["worst_ps"], result.times)
+            missing.update(result.missing)
+            if result.reason:
+                row["failed_trials"] += result.rtl_error != "timeout"
                 if row["first_failure"] is None:
                     row["first_failure"] = dict(phase_ps=case.phase, offset_ps=case.phase-c.phase,
                                                 seed=case.seed)
-                    row["reason"] = reason
+                    row["reason"] = result.reason
         row["executed"] = row["executed_trials"] == len(cases)
         row["unmeasured"] = sorted(missing)
-        if not row["failed_trials"]:
+        if not row["failed_trials"] and row["rtl_timeouts"]:
+            row["status"] = "TIMEOUT"
+        elif not row["failed_trials"]:
             row["status"] = "SILICON_ONLY" if row["silicon_only"] else "PASS"
     except (Exception, SystemExit) as exc:
         row["reason"] = f"{type(exc).__name__}: {exc}".replace(str(ROOT), ".")
@@ -375,6 +396,8 @@ def summarize(rows, required, quick=False):
                 executed_trials=sum(r["executed_trials"] for r in rows),
                 failed_trials=sum(r["failed_trials"] for r in rows),
                 rtl_clocks=sum(r["rtl_clocks"] for r in rows),
+                rtl_timeouts=sum(r["rtl_timeouts"] for r in rows),
+                rtl_mismatches=sum(r["rtl_mismatches"] for r in rows),
                 failed=sum(r["status"] == "FAIL" for r in rows),
                 missing_required=sorted(set(required) - completed))
 
@@ -438,12 +461,13 @@ def main(argv=None):
             print(name, "max non-padding words", role["max_words"], "worst ps", role["worst_ps"])
         print("executed", report["executed"], "failed", report["failed"])
         if args.rtl:
-            print("RTL clocks compared", report["rtl_clocks"])
+            print("RTL clocks compared", report["rtl_clocks"], "mismatches", report["rtl_mismatches"],
+                  "timeouts", report["rtl_timeouts"])
         print("trials", report["executed_trials"], "of", report["trials"], "failed", report["failed_trials"])
         print(SILICON_LABEL, report["silicon_count"], *report["silicon_only"])
         print("missing required", len(report["missing_required"]), *report["missing_required"])
     return int(not report["executed"] or bool(report["failed"] or report["missing_required"])
-               or args.rtl and not report["rtl_clocks"])
+               or args.rtl and (not report["rtl_clocks"] or bool(report["rtl_timeouts"])))
 
 
 if __name__ == "__main__":
