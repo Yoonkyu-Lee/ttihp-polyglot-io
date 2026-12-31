@@ -14,9 +14,10 @@ module inputs (
     input  wire [1:0]  set,       // CFG FILTUIO, CFG FILTUI
     input  wire [7:0]  set_mask,
     input  wire [1:0]  set_len,
-    output wire [15:0] pin        // filtered level, valid in this same clock
+    output wire [15:0] pin,       // filtered level, valid in this same clock
+    output reg  [15:0] prev       // level in the previous clock
 );
-  reg [15:0] meta, s, prev;
+  reg [15:0] meta, s;
   always @(posedge clk) begin
     meta <= pad;
     s    <= meta;

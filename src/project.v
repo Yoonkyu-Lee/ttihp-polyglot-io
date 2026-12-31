@@ -29,26 +29,51 @@ module tt_um_yoonkyu_lee_polyglot_io (
     if (rst) now <= 16'd0;
     else now <= now + 16'd1;
 
-  // Levels by pin index
-  wire [23:0] pin;
-  assign pin[23:16] = uo_out;
+  // Levels by pin index, in this clock and in the previous one
+  wire [23:0] pin, prev;
+  reg  [7:0]  uo_prev;
+  always @(posedge clk) uo_prev <= uo_out;
+  assign pin[23:16]  = uo_out;
+  assign prev[23:16] = uo_prev;
 
   wire [2:0]  cfg;
-  wire [15:0] cfg_value;
+  wire [15:0] value;
+  inputs inputs (
+      .clk(clk), .rst(rst), .pad({uio_in, ui_in}), .pin(pin[15:0]), .prev(prev[15:0]),
+      .set(cfg[1:0]), .set_mask(value[15:8]), .set_len(value[1:0])
+  );
+
   wire [15:0] drive, level;
   wire [7:0]  free;
-
-  inputs inputs (
-      .clk(clk), .rst(rst), .pad({uio_in, ui_in}), .pin(pin[15:0]),
-      .set(cfg[1:0]), .set_mask(cfg_value[15:8]), .set_len(cfg_value[1:0])
-  );
-
+  wire [3:0]  port_on, port_drive, port_level, port_free;
+  wire [19:0] port_out;
   pins pins (
       .clk(clk), .rst(rst),
-      .od_set(cfg[2]), .od_mask(cfg_value[15:8]), .od_value(cfg_value[7:0]),
+      .od_set(cfg[2]), .od_mask(value[15:8]), .od_value(value[7:0]),
       .drive(drive), .level(level), .free(free),
+      .port_on(port_on), .port_out(port_out),
+      .port_drive(port_drive), .port_level(port_level), .port_free(port_free),
       .uio_out(uio_out), .uio_oe(uio_oe), .uo_out(uo_out)
   );
+
+  // Port i belongs to thread i
+  wire [1:0]  thread;
+  wire [8:0]  port_op;
+  wire [3:0]  port_arg, again;
+  wire [23:0] flags;
+  wire [63:0] word, stamp;
+  genvar i;
+  generate
+    for (i = 0; i < 4; i = i + 1) begin : ports
+      port port (
+          .clk(clk), .rst(rst), .now(now), .pin(pin), .prev(prev),
+          .op(thread == i ? port_op : 9'd0), .arg(port_arg), .b(value), .again(again[i]),
+          .flags(flags[6*i+:6]), .word(word[16*i+:16]), .stamp(stamp[16*i+:16]),
+          .tx_on(port_on[i]), .out(port_out[5*i+:5]),
+          .drive(port_drive[i]), .level(port_level[i]), .free(port_free[i])
+      );
+    end
+  endgenerate
 
   wire        load, load_prog, load_data;
   wire [9:0]  load_addr;
@@ -67,7 +92,9 @@ module tt_um_yoonkyu_lee_polyglot_io (
       .pc0(pc), .prog1(prog_q),
       .data_addr(data_addr), .data_re(data_re), .data_we(data_we), .data_out(data_d), .data4(data_q),
       .drive(drive), .level(level), .free(free),
-      .cfg(cfg), .cfg_value(cfg_value)
+      .cfg(cfg), .value(value),
+      .thread(thread), .port_op(port_op), .port_arg(port_arg), .port_again(|again),
+      .port_flags(flags[6*thread+:6]), .port_word(word[16*thread+:16]), .port_stamp(stamp[16*thread+:16])
   );
 
   RM_IHPSG13_1P_1024x32_c2_bm_bist pmem (

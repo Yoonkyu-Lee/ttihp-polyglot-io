@@ -22,6 +22,7 @@ project:
     - "inputs.v"
     - "loader.v"
     - "pins.v"
+    - "port.v"
     - "sram_bb.v"
 
 # The pinout of your project. Leave unused pins blank. DO NOT delete or add any pins.

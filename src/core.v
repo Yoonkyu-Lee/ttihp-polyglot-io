@@ -32,7 +32,16 @@ module core (
     output reg  [7:0]  free,
 
     output wire [2:0]  cfg,       // write configuration word 0-2
-    output wire [15:0] cfg_value
+    output wire [15:0] value,
+
+    // Port of the thread that executes in this clock
+    output wire [1:0]  thread,
+    output wire [8:0]  port_op,   // CLR GET SCHED PUT, CFG RPER TPER CTL RX TX
+    output wire [3:0]  port_arg,
+    input  wire        port_again,
+    input  wire [5:0]  port_flags,
+    input  wire [15:0] port_word,
+    input  wire [15:0] port_stamp
 );
   localparam [3:0] ARITH = 4'd0, LOGIC = 4'd1, CRC = 4'd2, LD = 4'd3, ST = 4'd4, IN = 4'd5,
                    OUT = 4'd6, BRANCH = 4'd7, JMP = 4'd8, WAIT = 4'd9, PORT = 4'd10, NONE = 4'd15;
@@ -78,7 +87,7 @@ module core (
   wire [9:0]  next3 = pc3 + 10'd1;
 
   wire        time3 = $signed(now - b3) >= 16'sd0;
-  wire [31:0] index = {6'b000001, 1'b1, time3, pin};
+  wire [31:0] index = {port_flags, 1'b1, time3, pin};
   wire        hit3  = index[ir3[21:17]] == ir3[16];
 
   reg  [5:0]  cancel [0:3];
@@ -87,9 +96,15 @@ module core (
   wire [2:0]  act     = ir3[27:25];
   wire        act_pin = index[ir3[15:11]];
 
-  wire [3:0]  cfg3 = op3 == PORT & fn3 == 2'd0 & ir3[25:24] == 2'd0 ? 4'd1 << ir3[23:22] : 4'd0;
-  assign cfg       = cfg3[2:0];
-  assign cfg_value = b3;
+  wire [3:0]  arg3 = ir3[25:22];
+  wire [3:0]  sub3 = op3 == PORT ? 4'd1 << fn3 : 4'd0;
+  wire [8:0]  cfg3 = sub3[0] ? 9'd1 << arg3 : 9'd0;
+  wire        get3 = sub3[3] & ~arg3[0];
+  assign cfg      = cfg3[2:0];
+  assign value    = b3;
+  assign thread   = t3;
+  assign port_op  = {sub3[3] & arg3[0], get3, sub3[2:1], cfg3[8:4]};
+  assign port_arg = arg3;
   integer t;
   always @(posedge clk)
     if (rst) for (t = 0; t < 4; t = t + 1) cancel[t] <= 6'd0;
@@ -141,7 +156,7 @@ module core (
           3'd0: y3 = pin[15:0];
           3'd1: y3 = {8'd0, pin[23:16]};
           3'd2: y3 = now;
-          3'd3: y3 = 16'd0;
+          3'd3: y3 = port_stamp;
           3'd4: y3 = {8'd0, index[31:26], 2'd0};
           3'd5: y3 = {14'd0, t3};
           default: wen3 = 1'b0;
@@ -158,6 +173,10 @@ module core (
           default: y3 = {1'b0, a3[15:1]};
         endcase
         wen3 = act3 & (act == 3'd1 | act == 3'd2 | act == 3'd6 | act == 3'd7);
+      end
+      PORT: begin
+        y3   = port_word;
+        wen3 = get3 & ~port_again;
       end
       default: wen3 = 1'b0;
     endcase
@@ -196,7 +215,7 @@ module core (
       3'd6: cond3 = hit3;
       default: cond3 = 1'b0;
     endcase
-  wire again3 = op3 == WAIT & ~hit3 & ~cancel3;
+  wire again3 = (op3 == WAIT & ~hit3 & ~cancel3) | port_again;
   wire jump3  = op3 == JMP | cancel3 | (op3 == BRANCH & cond3);
   always @(posedge clk)
     if (again3) pc4 <= pc3;
