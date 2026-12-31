@@ -7,7 +7,27 @@ on:
 permissions: {}
 
 jobs:
+  # Runs before the approval and without the key. Approve only when this job is green.
+  check:
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: read
+      actions: read # read the protection of the exam environment
+    steps:
+      - name: Checkout frozen commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+
+      - name: Verify the seal and the protection
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git merge-base --is-ancestor HEAD origin/main
+          python3 exam/exam.py check --repo "$GITHUB_REPOSITORY"
+
   open:
+    needs: check
     runs-on: ubuntu-26.04
     # The key exists only in this environment, and every run waits for the owner's approval.
     environment: exam
@@ -15,7 +35,7 @@ jobs:
       contents: write # push the opened question to the exam-opened branch
     steps:
       - name: Checkout frozen commit
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
 

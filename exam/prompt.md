@@ -4,10 +4,10 @@ Chip limits (digital 3.3 V pins only, no analog):
 
 {limits}
 
-Write {count} candidates for each of two groups:
+Write exactly {count} different candidates for each of two groups:
 
-- "driven": the chip decides the timing. It generates the clock, the pulse widths or the bit cells itself.
-- "followed": the outside world decides the timing. The chip has to detect, sample or answer within a deadline set by an external signal.
+- "driven": the chip decides the timing. It generates the clock, the pulse widths or the bit cells itself, and at least one output has to toggle at {driven_min_toggle_mhz} MHz or faster.
+- "followed": the outside world decides the timing. The chip has to detect, sample or answer within a deadline set by an external signal, and at least one such deadline is {followed_max_response_ns} ns or shorter.
 
 {subject}
 

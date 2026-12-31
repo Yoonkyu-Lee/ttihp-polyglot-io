@@ -1,4 +1,6 @@
 {
+  "repository_id": 1518753826,
+  "owner_id": 241681100,
   "limits": {
     "clock_mhz": null,
     "inputs": 8,
@@ -8,6 +10,10 @@
     "max_pin_toggle_mhz": null,
     "program_words": null,
     "data_bytes": null
+  },
+  "floors": {
+    "driven_min_toggle_mhz": null,
+    "followed_max_response_ns": null
   },
   "frozen": ["src", "info.yaml", "docs/isa.md", "fw/asm.py"]
 }
