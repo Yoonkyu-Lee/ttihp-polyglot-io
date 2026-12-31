@@ -45,6 +45,9 @@ class StimulusTest(unittest.TestCase):
         self.assertNotEqual(case.inputs, core(137).inputs)
         self.assertFalse(any(w >> 28 == 10 for w in case.program))
         hits = reference(case).model.hits
+        for scene in directed():
+            if scene.name in ("filter", "threshold"):
+                hits.update(reference(scene).model.hits)
         self.assertEqual(CORE - hits.keys(), {"loader_wrap", "reset_running"})
         self.assertEqual(PORT & hits.keys(), set())
 
@@ -125,3 +128,17 @@ endmodule
                 always @(posedge clk) dmem.i_SRAM_1P_behavioral_bm_bist.memory[3] <= 16'h0;""")
             with self.assertRaisesRegex(Mismatch, r"result.mem\[3\]"):
                 trace.compare(image, "store")
+
+    def test_firmware_replay_cannot_pass_on_the_model_alone(self):
+        from firmware_test import idle, two_bytes
+        with scratch() as work:
+            rtl = self.fixture(work, "assign uio_oe = 0;")
+            row = firmware.run_scene(firmware.i2c, firmware.i2c.Config(op="other"), idle,
+                                     quick=True, rtl=rtl)
+            self.assertEqual(row["status"], "PASS", row)
+            self.assertGreater(row["rtl_clocks"], 2000)
+            row = firmware.run_scene(firmware.uart, firmware.uart.Config(words=(0, 0)),
+                                     two_bytes, quick=True, rtl=rtl)
+            self.assertEqual(row["status"], "FAIL")
+            self.assertIn("Mismatch", row["reason"])
+            self.assertIn("clock=", row["reason"])

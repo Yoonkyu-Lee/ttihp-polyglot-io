@@ -39,6 +39,12 @@ initial begin
   $writememb("result.mem", `DMEM);
   if ($test$plusargs("serial")) $writememb("result.prog", `PMEM);
 `ifdef REGFILE
+  // Measurement: 024a705 writes rf two edges after execution. Snapshot
+  // SRAM first, then retire exactly those two pending register writes.
+  repeat (2) begin
+    #8 clk = 1;
+    #8 clk = 0;
+  end
   $writememb("result.regs", `REGFILE);
 `endif
   $display("COMPLETE %0d %0d", cycles, checked);

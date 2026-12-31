@@ -21,20 +21,38 @@ from stimulus import CORE, PORT, Observed, ResetSync, core, directed, ports, res
 TEST = Path(__file__).resolve().parent
 ROOT = TEST.parent
 TMP = ROOT / ".tmp"
+REGS = "core.rf"
 
 
 class Mismatch(AssertionError):
     pass
 
 
-def project():
-    text = (ROOT / "info.yaml").read_text(encoding="utf8")
+def project(config=ROOT / "info.yaml"):
+    text = config.read_text(encoding="utf8")
     top = re.search(r'(?m)^\s*top_module:\s*["\']?(\w+)', text).group(1)
     files = text.split("source_files:", 1)[1].split("pinout:", 1)[0]
     names = re.findall(r'(?m)^\s*-\s*["\']?([\w./-]+\.s?v)\b', files)
     if not names or not re.search(rf"\b{top}\s+user_project\b", (TEST / "tb.v").read_text()):
         raise ValueError("info.yaml sources or tb.v top instance missing")
     return top, names
+
+
+def snapshot(work, rev):
+    """Pin all compiler inputs to one local commit during concurrent edits."""
+    if not rev:
+        return ROOT / "src"
+    commit = invoke(["git", "rev-parse", "--verify", "--end-of-options", rev+"^{commit}"], ROOT).strip()
+    def copy(path, dest):
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(subprocess.check_output(["git", "show", f"{commit}:{path}"], cwd=ROOT))
+    src = work / "sources"
+    copy("info.yaml", src / "info.yaml")
+    for name in project(src / "info.yaml")[1]:
+        if Path(name).is_absolute() or ".." in Path(name).parts:
+            raise ValueError("invalid source path")
+        copy("src/" + name, src / name)
+    return src
 
 
 @contextmanager
@@ -54,7 +72,7 @@ def invoke(args, cwd, timeout=180):
 
 
 def compile_rtl(work, src=ROOT / "src", regs=None):
-    _, names = project()
+    _, names = project(src / "info.yaml") if (src / "info.yaml").is_file() else project()
     image = work / "lockstep.vvp"
     args = ["iverilog", "-g2012", "-DSIM", "-DFUNCTIONAL", "-DLOCKSTEP",
             "-I", str(TEST), "-I", str(src), "-s", "tb", "-o", str(image)]
@@ -174,8 +192,8 @@ def cases(seeds, no_ports=False, include_serial=True):
         if not no_ports:
             yield seed, ports(seed)
     yield seeds[0], core(seeds[0], restart=True)
-    if not no_ports:
-        for case in directed():
+    for case in directed():
+        if not no_ports or case.name in ("filter", "threshold", "actions"):
             yield seeds[0], case
     if include_serial:
         yield seeds[0], core(seeds[0], load=True)
@@ -185,7 +203,8 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--seed", type=int, action="append")
     parser.add_argument("--no-ports", action="store_true")
-    parser.add_argument("--regs", help="flat register memory below the project instance")
+    parser.add_argument("--rev", help="compile a committed local RTL revision")
+    parser.add_argument("--regs", default=REGS, help="flat register memory below the project instance")
     parser.add_argument("--sources", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     if args.sources:
@@ -193,7 +212,7 @@ def main(argv=None):
         return 0
     hits, total, count = Counter(), 0, 0
     with scratch() as work:
-        image = compile_rtl(work, regs=args.regs)
+        image = compile_rtl(work, snapshot(work, args.rev), args.regs)
         for seed, case in cases(args.seed or [1, 41, 137, 631], args.no_ports):
             trace = reference(case)
             label = f"seed={seed} case={case.name}"

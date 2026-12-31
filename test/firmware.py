@@ -304,10 +304,10 @@ def run_trial(c, program, data, rtl=None):
     try:
         trace = None
         if rtl:
-            from lockstep import Trace
+            from lockstep import REGS, Trace
             trace = Trace(program, data)
         wave = capture(mod, c, program, data, trace)
-        clocks = trace.compare(rtl, f"seed={c.seed} phase={c.phase} {c.name}") if rtl else 0
+        clocks = trace.compare(rtl, f"seed={c.seed} phase={c.phase} {c.name}", REGS) if rtl else 0
         reasons, missing = judge(mod, c, wave)
         return True, " / ".join(reasons), missing, responses(mod, c, wave), clocks
     except (Exception, SystemExit) as exc:
@@ -379,6 +379,10 @@ def summarize(rows, required, quick=False):
                 missing_required=sorted(set(required) - completed))
 
 
+def quick_scene(c, variant, rtl):
+    return run_scene(MODULE[type(c)], c, quick=True, variant=variant, rtl=rtl)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("prefix", nargs="*")
@@ -386,12 +390,15 @@ def main(argv=None):
     parser.add_argument("--json", action="store_true")
     parser.add_argument("--variant", choices=("port",), help="prefer the role's _port.s when present")
     parser.add_argument("--rtl", action="store_true", help="also replay every sampled clock in Icarus")
+    parser.add_argument("--rtl-rev", help="compile RTL from a local commit instead of the working tree")
     parser.add_argument("--quick", action="store_true", help="one original phase and seed per scene")
     parser.add_argument("--jobs", type=int, help="worker processes (1 for serial execution)")
     args = parser.parse_args(argv)
+    if args.rtl_rev and not args.rtl:
+        parser.error("--rtl-rev requires --rtl")
     if args.jobs is not None and args.jobs < 1:
         parser.error("--jobs must be positive")
-    jobs = args.jobs or (1 if args.quick else min(os.cpu_count() or 1, 12))
+    jobs = args.jobs or (1 if args.quick and not args.rtl else min(os.cpu_count() or 1, 12))
     required = set(Path(__file__).with_name("required.txt").read_text(encoding="utf8").splitlines())
     rows = []
     if not args.json:
@@ -399,20 +406,29 @@ def main(argv=None):
     with ExitStack() as stack:
         rtl = None
         if args.rtl:
-            from lockstep import compile_rtl, scratch
-            rtl = compile_rtl(stack.enter_context(scratch()))
+            from lockstep import REGS, compile_rtl, scratch, snapshot
+            work = stack.enter_context(scratch())
+            rtl = compile_rtl(work, snapshot(work, args.rtl_rev), REGS)
         pool = stack.enter_context(ProcessPoolExecutor(jobs)) if jobs > 1 else None
+        selected = []
         for mod, c in scenes():
             if c.grade == REQUIRED:
                 required.add(c.name)
             if args.grade and c.grade != args.grade or args.prefix and not c.name.startswith(tuple(args.prefix)):
                 continue
-            row = run_scene(mod, c, quick=args.quick, pool=pool, variant=args.variant, rtl=rtl)
+            selected.append(c)
+        if pool and args.quick:
+            # A one-element map per scene would leave all other workers idle.
+            results = pool.map(quick_scene, selected, repeat(args.variant), repeat(rtl))
+        else:
+            results = (run_scene(MODULE[type(c)], c, quick=args.quick, pool=pool,
+                                 variant=args.variant, rtl=rtl) for c in selected)
+        for row in results:
             rows.append(row)
             if not args.json:
                 first = row["first_failure"]
                 detail = f"phase={first['phase_ps']}ps seed={first['seed']}" if first else ""
-                print(row["status"], c.name, f"failed {row['failed_trials']}/{row['trials']}",
+                print(row["status"], row["name"], f"failed {row['failed_trials']}/{row['trials']}",
                       detail, row["reason"], flush=True)
     report = summarize(rows, required, args.quick)
     if args.json:

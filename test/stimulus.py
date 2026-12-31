@@ -13,18 +13,18 @@ COND = "BEQ BNE BLT BGE BANY BNONE BPIN".split()
 ACT = "wait shift_in_l shift_in_r low high release shift_out_l shift_out_r".split()
 SOURCES = "PINS UO NOW STAMP FLAGS TID".split()
 CFG = "FILTUI FILTUIO OD CANCEL TX RX CTL TPER RPER".split()
-CORE = set(ALU + COND + ACT + SOURCES + [
+CORE = set(ALU + COND + ACT + SOURCES + CFG[:4] + [
     "LD", "ST", "UIO", "OUT", "REL", "JMP", "link", "indirect", "reserved",
     "taken", "fallthrough", "wait_retry", "forward", "immediate", "register", "loader_wrap",
-    "reset_running",
+    "reset_running", "filtered_reject", "filtered_pass", "open_drain", "cancel_ready",
 ])
-PORT = set(CFG + """
+PORT = set(CFG[4:] + """
 PUT GET SCHED CLR tx_timer tx_edge tx_early rx_timer rx_edge tx_msb tx_lsb rx_msb rx_lsb
 tx_fall tx_rise tx_both2 tx_both3 rx_fall rx_rise rx_both2 rx_both3
 tx_shift tx_load tx_empty rx_sample rx_complete rx_overflow false_start
 gate_close gate_reopen closed_put abort_put abort_sched owner_conflict thread_blocked
-open_drain filtered_reject filtered_pass owed_load owed_back schedule_wrap
-schedule_low schedule_high schedule_release schedule_over_shift cancel_ready
+owed_load owed_back schedule_wrap
+schedule_low schedule_high schedule_release schedule_over_shift
 put_load put_edge put_delayed get_empty_sample get_full_sample
 close_put close_sched replace_due reset_shift reset_due reset_sample
 reset_close ctl_close clear_ovf clear_udf clear_abt
@@ -162,10 +162,15 @@ def directed():
     tx = [cfg(6, 1024), cfg(4, 0xa800)]
     gate = [cfg(6, 0x461), cfg(4, 0x8000)]
     read = [FLAGS, out(0), STAMP, out(0)]
+    yield scenario("actions", [mov(0, 0), wait(1, pin=25), out(0), wait(2, pin=25),
+                               wait(3), wait(4), wait(5), wait(6), mov(0, 1), wait(7)])
     yield scenario("filter", [cfg(0, 0x0103), cfg(1, 0x0102), cfg(2, 257),
                               wait(3), wait(4), cfg(3, 0x39), wait(3) | 1024 | 8,
                               wait(3, 16), 0x50000000, out(0)],
                    [(6, 1), (8, 0), (10, 1)])
+    yield scenario("threshold", [cfg(0, 0x0103), 0x50000000, out(0), 0x50000000, out(0),
+                                 cfg(1, 0x0102), 0x50000000, 0x10070008, out(0)],
+                   [(5, 1)])
     yield scenario("owners", tx + [put(2, 1), wait(3), cfg(4, 0), wait(4)],
                    [(13, 1), (14, 0), (17, 1)],
                    other=[cfg(6, 1024), cfg(4, 0x8000), put(3, 0), put(4, 15)])
