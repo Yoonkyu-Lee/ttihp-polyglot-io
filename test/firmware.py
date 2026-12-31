@@ -1,0 +1,321 @@
+"""Run assembled firmware against the existing pin oracles (integer ps).
+
+The scene starts at now=2000. The peer applies Config.phase once. Only
+the first synchronizer flop's optional late capture is injected here.
+"""
+
+import argparse
+import json
+from pathlib import Path
+from random import Random
+import sys
+
+import check_i2c as i2c
+import check_spi as spi
+import check_uart as uart
+from check_test import exercised
+from model import Model
+from pins import LIMIT, NS, OPTIONAL, RECOMMENDED, REQUIRED, SECOND, Report, Sim, Z
+
+ROOT = Path(__file__).resolve().parents[1]
+HZ = 60_000_000
+PAD = 5 * NS
+READY = 2000
+
+# ISA indices, including the drive contribution on bidirectional inputs.
+PINS = {
+    "uart": {"rx": 2, "tx": 16, "err": 17, "brk": 18},
+    "spi_target": {"cs": 3, "sck": 4, "mosi": 5, "miso": 8},
+    "spi_controller": {"go": 13, "cs": 19, "sck": 20, "mosi": 21, "miso": 6},
+    "i2c_target": {"sda": 9, "scl": 10},
+    "i2c_controller": {"sda": 11, "scl": 12, "go": 14},
+}
+
+
+def settings(mod, c):
+    if mod is uart:
+        return "uart", dict(BAUD=c.baud, PARITY="NEO".index(c.parity), STOP=c.stop)
+    if mod is spi:
+        defines = dict(MODE=c.mode, LSB=int(c.lsb))
+        if c.role == "controller":
+            defines["RATE"] = c.hz
+        return "spi_" + c.role, defines
+    return "i2c_" + c.role, dict(ADDR=c.address, RATE=c.khz * 1000)
+
+
+def assemble(path, **defines):
+    sys.path.insert(0, str(ROOT))
+    try:
+        from fw.asm import assemble as build
+        return build(path, **defines)
+    finally:
+        sys.path.pop(0)
+
+
+def size(program, data):
+    for words, bits in ((program, 32), (data, 16)):
+        if len(words) != 1024 or any(type(w) is not int or not 0 <= w < 1 << bits for w in words):
+            raise ValueError(f"expected 1024 unsigned {bits}-bit words")
+    # The image cannot distinguish explicit self-jumps from assembler padding.
+    return sum(w != 0x80040000 | a for a, w in enumerate(program))
+
+
+def tick(n):
+    return n * SECOND // HZ
+
+
+def ceiling(ps):
+    return -(-ps * HZ // SECOND)
+
+
+def idle(mod, c):
+    if mod is uart:
+        return {"rx": 1}
+    if mod is spi and c.role == "target":
+        return {"cs": 1, "sck": c.mode >> 1, "mosi": 0}
+    if mod is spi:
+        return {"go": 0, "miso": Z}
+    return {"sda": 1, "scl": 1}
+
+
+def driver(outputs, index):
+    uo, out, oe = outputs
+    if index >= 16:
+        return uo >> (index - 16) & 1
+    bit = index - 8
+    return out >> bit & 1 if oe >> bit & 1 else Z
+
+
+class Board:
+    def __init__(self, mod, c, model):
+        self.model = model
+        self.sim = i2c.bus(c) if mod is i2c else Sim(c.seed)
+        self.rng = Random(c.seed)
+        self.captures = {}
+        self.mapping = PINS[settings(mod, c)[0]]
+        self.ui = self.uio = 0
+        self.outputs = model.uo, model.uio_out, model.uio_oe
+        self.drives = [(p, i) for p, i in self.mapping.items() if i >= 8]
+        for p, i in self.mapping.items():
+            if i < 16:
+                self.sample(i, idle(mod, c).get(p, 0))
+                self.sim.listen(p, lambda v, i=i: self.input(i, v))
+        for p, i in self.drives:
+            self.sim.drive("dut", p, driver(self.outputs, i))
+
+    def sample(self, i, value):
+        if i < 8:
+            self.ui = self.ui & ~(1 << i) | int(value == 1) << i
+        else:
+            self.uio = self.uio & ~(1 << (i-8)) | int(value == 1) << (i-8)
+
+    def input(self, i, value):
+        s = self.sim
+        # Report rejects X in the public trace. Continue with a binary
+        # sample so a contention failure still reaches the checker.
+        n = ceiling(s.now + PAD)
+        if not s.now:
+            s.after(tick(n), self.sample, i, value)
+            return
+        # A sub-clock pulse can have both edges before one sample. Use
+        # one decision per flop per edge so the two cannot arrive reversed.
+        if i not in self.captures or self.captures[i][0] != n:
+            self.captures[i] = n, tick(n + self.rng.getrandbits(1))
+        s.after(self.captures[i][1] - s.now, self.sample, i, value)
+
+    def run(self, end):
+        # Batch only between board events. Every chip clock still executes.
+        s, step = self.sim, self.model.step
+        n, stop = 0, ceiling(end)
+        outputs = self.outputs
+        while n < stop:
+            if s.queue and s.next_time <= tick(n):
+                s.run(tick(n))
+            limit = min(stop, ceiling(s.next_time)) if s.queue else stop
+            ui, uio = self.ui, self.uio
+            while n < limit:
+                result = step(ui, uio)
+                n += 1
+                if result != outputs:
+                    for p, i in self.drives:
+                        value = driver(result, i)
+                        if value != driver(outputs, i):
+                            s.after(tick(n) + PAD - s.now, s.drive, "dut", p, value)
+                    outputs = result
+                    break
+        self.outputs = outputs
+        return s.run(end)
+
+
+def horizon(mod, c):
+    # Include the peer's recovery/idle tail and bound a stalled peer.
+    if mod is uart:
+        bits = (len(c.words) + 7) * c.length + c.low + c.tx_break
+        return round(bits * max(c.period, c.rx_period)) + 2*(c.phase + c.phase_span)
+    if mod is spi:
+        return (128 if c.role == "controller" else 16*len(c.words) + 64) * c.period + c.phase + c.phase_span
+    periods = 360 if c.role == "controller" else 200
+    return periods * SECOND // (c.khz * 1000) + (c.stretch[2] if c.stretch else 0) + c.phase + c.phase_span
+
+
+def capture(mod, c, program, data):
+    model = Model(program, data)
+    boot = Board(mod, c, model)
+    for pin, v in idle(mod, c).items():
+        if pin not in boot.sim.pulls:
+            boot.sim.drive("peer", pin, v)
+    boot.run(tick(READY))
+    board = Board(mod, c, model)
+    mod.peer(board.sim, c)
+    return board.run(horizon(mod, c))
+
+
+def responses(mod, c, w):
+    worst = {}
+
+    def record(label, start, end):
+        if end >= start:
+            worst[label] = max(worst.get(label, 0), end-start)
+
+    if mod is uart:
+        sources = [a for a, _, v, _ in uart.receive(w, c) if type(v) is int]
+        minimum = int(2*c.length)*SECOND*1000//(2*c.baud*(1000+c.allowance))
+        ready = 0
+        starts = []
+        for t in w.edges("tx", 0):
+            if t >= ready:
+                starts.append(t)
+                ready = t + minimum
+        for a, b in zip(sources, starts):
+            record("rx_start_to_tx_start", a, b)
+    elif mod is spi:
+        target = c.role == "target"
+        pin = "miso" if target else "mosi"
+        selects = w.edges("cs", 0)
+        releases = w.edges("cs", 1)
+        for go, cs in zip(w.edges("go", 1), selects):
+            record("go_to_cs", go, cs)
+        for j, (a, b) in enumerate(zip(selects, releases)):
+            edges = w.between("sck", a, b)
+            for k in range(c.mode & 1, len(edges), 2):
+                launch = edges[k-1][0] if k else a
+                stop = edges[k+1][0] if k+1 < len(edges) else b
+                for t, value in w.between(pin, launch, stop, "dut"):
+                    if value in (0, 1):
+                        record(("sck" if k else "cs") + "_to_" + pin, launch, t)
+            if target:
+                stop = selects[j+1] if j+1 < len(selects) else w.end+1
+                for t, value in w.between(pin, b, stop, "dut"):
+                    if value == Z:
+                        record("cs_to_miso_release", b, t)
+                        break
+    else:
+        report = Report(i2c.IDS, w, "I-1")
+        clean = i2c.clean(w, c, report)
+        records = i2c.decode(clean, report, c)
+        for go, start in zip(w.edges("go", 1), (a for kind, a, _ in records if kind == "S")):
+            record("go_to_start", go, start)
+        for _, _, slots in records:
+            for k, (fall, rise, value, changed) in enumerate(slots):
+                drives = w.between("sda", fall, rise+1, "dut")
+                if not drives:
+                    continue
+                t, v = drives[-1]
+                if k % 9 == 8:
+                    if v == 0 and value == 0:
+                        record("scl_to_ack", fall, max(t, changed))
+                elif value == int(v == Z):
+                    record("scl_to_sda", fall, max(t, changed))
+    return worst
+
+
+def judge(mod, c, wave):
+    report = mod.check(wave, c)
+    missing = sorted(item for item in exercised(mod, c) if not report[item].count)
+    failures = report.failures()
+    reasons = []
+    if failures:
+        first = min(failures, key=lambda key: failures[key].time)
+        result = failures[first]
+        reasons.append(f"{first} at {result.time} ps: {result.reason}")
+    if missing:
+        reasons.append("unmeasured " + ", ".join(missing))
+    if not any(item.count for item in report.values()):
+        reasons.append("zero checks")
+    return reasons, missing
+
+
+def scenes():
+    for mod in (uart, spi, i2c):
+        for c in mod.scenes():
+            yield mod, c
+
+
+def run_scene(mod, c, build=assemble):
+    role, defines = settings(mod, c)
+    row = dict(name=c.name, grade=c.grade, role=role, defines=defines, status="FAIL",
+               reason="", executed=False, words=None, worst_ps={}, unmeasured=[])
+    try:
+        if mod is uart and (c.bits != 8 or c.stop not in (1, 2)):
+            raise ValueError("UART firmware contract only supports eight data bits and 1 or 2 stops")
+        program, data = build(ROOT / "fw" / (role + ".s"), **defines)
+        row["words"] = size(program, data)
+        wave = capture(mod, c, program, data)
+        reasons, row["unmeasured"] = judge(mod, c, wave)
+        row["executed"] = True
+        row["worst_ps"] = responses(mod, c, wave)
+        if reasons:
+            row["reason"] = " / ".join(reasons)
+        else:
+            row["status"] = "PASS"
+    except (Exception, SystemExit) as exc:
+        row["reason"] = f"{type(exc).__name__}: {exc}".replace(str(ROOT), ".")
+    return row
+
+
+def summarize(rows, required):
+    roles = {}
+    completed = set()
+    for r in rows:
+        role = roles.setdefault(r["role"], dict(max_words=None, worst_ps={}))
+        if r["words"] is not None:
+            role["max_words"] = max(role["max_words"] or 0, r["words"])
+        for k, v in r["worst_ps"].items():
+            role["worst_ps"][k] = max(v, role["worst_ps"].get(k, 0))
+        if r["executed"]:
+            completed.add(r["name"])
+    return dict(scenes=rows, roles=roles, executed=len(completed),
+                failed=sum(r["status"] == "FAIL" for r in rows),
+                missing_required=sorted(set(required) - completed))
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("prefix", nargs="*")
+    parser.add_argument("--grade", choices=(REQUIRED, RECOMMENDED, LIMIT, OPTIONAL))
+    parser.add_argument("--json", action="store_true")
+    args = parser.parse_args(argv)
+    required = set(Path(__file__).with_name("required.txt").read_text(encoding="utf8").splitlines())
+    rows = []
+    for mod, c in scenes():
+        if c.grade == REQUIRED:
+            required.add(c.name)
+        if args.grade and c.grade != args.grade or args.prefix and not c.name.startswith(tuple(args.prefix)):
+            continue
+        row = run_scene(mod, c)
+        rows.append(row)
+        if not args.json:
+            print(row["status"], c.name, row["reason"], flush=True)
+    report = summarize(rows, required)
+    if args.json:
+        print(json.dumps(report, sort_keys=True))
+    else:
+        for name, role in report["roles"].items():
+            print(name, "max non-padding words", role["max_words"], "worst ps", role["worst_ps"])
+        print("executed", report["executed"], "failed", report["failed"])
+        print("missing required", len(report["missing_required"]), *report["missing_required"])
+    return int(not report["executed"] or bool(report["failed"] or report["missing_required"]))
+
+
+if __name__ == "__main__":
+    sys.exit(main())
