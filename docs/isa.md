@@ -46,6 +46,8 @@ elif count >= f:     level = s; count = 0      # the new level is used in this s
 else:                count = count + 1
 ```
 
+Changing f keeps `count`.
+
 ## Encoding
 
 `op` is bits 31:28. A field with the same name has the same position in every instruction unless given again. Reserved encodings do nothing and take one slot; other unused bits are ignored. Arithmetic is modulo 2^16, instruction addresses modulo 1024, `imm8` is zero-extended. `b` is register `rb` when bit 18 is 0, or the immediate when bit 18 is 1.
@@ -99,11 +101,11 @@ If cancel is on and the thread's cancel condition (`CFG CANCEL`) is true in a sl
 | 6 `CTL` | port | 15:12 receive length - 1, 11:7 output index, 6 gate enable, 5 open level, 4:0 gate index |
 | 7 `TPER`, 8 `RPER` | port | bit period P in clocks - 1 (P is 1-65536) |
 
-Every configuration word is 0 after reset. Writing `TX` or `TPER`, or `CLR` arg[1], resets the transmit side: the word being sent, the waiting word, the schedule, `UDF` and `ABT` are gone, and the pin keeps its state. Writing `RX` or `RPER`, or `CLR` arg[2], resets the receive side: the partial word, the received word and `OVF` are gone. Writing `CTL` resets both. Other `CFG` and `CLR` forms do not touch the port.
+Every configuration word is 0 after reset. Writing `TX` or `TPER`, or `CLR` arg[1], resets the transmit side: the word being sent, the waiting word, the schedule, `owed`, `UDF` and `ABT` are gone, and the pin keeps its state. Writing `RX` or `RPER`, or `CLR` arg[2], resets the receive side: the partial word, the received word and `OVF` are gone, and `STAMP` stays. Writing `CTL` resets both. Other `CFG` and `CLR` forms do not touch the port.
 
 ## Ports
 
-A port is one word buffer and one shifter in each direction. The text says what it is for; the code decides.
+A port is one word buffer and one shifter in each direction. The text says what it is for; the code decides. In the code, the definitions use the state at the start of the clock, then the lines below them run from top to bottom.
 
 **Bit order.** With msb first, a word of n bits is sent from bit n - 1 down to bit 0, and a received word has its first bit in bit n - 1. Otherwise bit 0 comes first. Unused high bits of a received word are 0.
 
@@ -120,13 +122,14 @@ closing = not open, and it was open in the previous clock    # never in the cloc
 edge   = enabled, open, source is edge, and the clock pin shows a selected edge
 expire = enabled, open, source is timer, active, and timer == 0
 ask    = (edge or expire) and (not active or left == 0)
-load   = enabled, open, full, and (ask, or not active and (source is timer, or early, or owed))
+back   = the clock pin shows an edge that is not selected
+load   = enabled, open, full, and (ask, or not active and (source is timer, or early, or owed and not back))
 
 if load:                  active = 1; full = 0; owed = 0; left = n - 1; timer = P - 1; drive the first bit
 elif ask:                 active = 0; if edge: UDF = 1; owed = 1
 elif edge or expire:      left = left - 1; timer = P - 1; drive the next bit
 elif active:              timer = timer - 1
-if the clock pin shows an edge that is not selected:  owed = 0
+if back:                  owed = 0
 
 if scheduled and open and signed16(now - time) >= 0:  scheduled = 0; drive the scheduled value
 if not open:              active = 0; owed = 0; release the output pin
@@ -148,9 +151,9 @@ elif sample:
     if source is timer, count == 0, one edge selected, and the clock pin is back at its level before that edge:
                           active = 0                                    # false start
     else:                 store the data pin as the next bit; count = count + 1; timer = P - 1
-        if count == n:    active = 0; count = 0
+        if count == n:    active = 0; count = 0      # this sample was the last bit of the word
                           if full and no GET takes it in this clock:  OVF = 1    # the new word is dropped
-                          else:  buffer = word; full = 1
+                          else:  buffer = the word with this last bit; full = 1
 elif active:              timer = timer - 1
 if not open:              active = 0; count = 0
 ```
@@ -170,12 +173,12 @@ if not open:              active = 0; count = 0
 | Event | Clock |
 |---|---|
 | Thread t executes | n = 3 + t + 4k |
-| Pad level seen in clock n, filter length f | the pad at the rising edge that starts clock n - 1 - f |
+| Pad level seen in clock n, filter length f | for a level that stays: the pad at the rising edge that starts clock n - 1 - f. The filter code decides for short pulses |
 | Thread writes a pin in clock n | pad changes at the edge that ends clock n |
 | Register or data memory written in clock n | the next instruction of any thread sees it; a load right after a store gives the stored value |
 | Edge or closed gate seen in clock n | port output changes at the edge that ends clock n |
 | `PUT` in clock n, idle port that loads at once | first bit at the edge that ends clock n + 1; with the timer source, bit i follows iP clocks later |
-| `SCHED` in clock n for time t | pad changes at the edge that ends clock t, or n + 1 if t is not later than that. A time more than 32768 clocks ahead counts as past |
+| `SCHED` in clock n for time t | pad changes at the edge that ends the first clock m after n with `signed16(m - t) >= 0` |
 | Start edge seen in clock n, period P | samples in clocks n + 1 + floor((P - 1) / 2) + iP |
 
 So, without a filter, an external edge reaches a port output after 2 to 3 clocks, plus one if the synchronizer resolves late, and a thread output 0 to 3 clocks after that.
