@@ -67,7 +67,8 @@ class Draw(unittest.TestCase):
                        {"pass_conditions": []}, {"sources": [{"title": "t", "url": "book", "sections": "1"}]},
                        {"fastest_toggle_mhz": 0.0001}, {"fastest_response_ns": 2000000},
                        {"fastest_response_ns": None}, {"shortest_pulse_ns": 19}, {"shortest_pulse_ns": 501},
-                       {"out_of_scope": ["x" * exam.CANDIDATE_SIZE]}):
+                       {"out_of_scope": ["x" * exam.CANDIDATE_SIZE]}, {"inputs": 0}, {"outputs": 0},
+                       {"fastest_response_between": "None "}):
             with self.subTest(change), self.assertRaisesRegex(exam.ExamError, "too few"):
                 exam.draw(questions(**change), SETUP)
 
@@ -152,7 +153,7 @@ class Setup(unittest.TestCase):
 
     def test_prompt_has_no_open_placeholder(self):
         for rehearsal in (False, True):
-            text = exam.build_prompt(SETUP, rehearsal)
+            text = exam.build_prompt(SETUP, (exam.HERE / "prompt.md").read_text(encoding="utf-8"), rehearsal)
             self.assertNotRegex(text, r"\{\w+\}")
             self.assertIn("0.001 MHz", text)
 
@@ -294,6 +295,11 @@ class Repository(unittest.TestCase):
         start = {"commit": head, "files": exam.exam_files(head)} if event == "attempt" else {}
         with self.log.open("a", encoding="utf-8", newline="\n") as log:
             log.write(json.dumps({"event": event, "number": number, **start, **changes}) + "\n")
+
+    def write_rest(self):
+        for event in ("sealed", "stored"):
+            self.add_entry(event, 1)
+            self.commit()
 
     def write_log(self, *events):
         number = 0
@@ -459,6 +465,52 @@ class Repository(unittest.TestCase):
         self.assertEqual((self.events(), self.keys), (["attempt"], []))
         self.assertEqual(self.git("show", "origin/main:README.md"), "one")
 
+    def test_a_commit_while_waiting_for_the_connection_is_not_published(self):
+        real, refused = exam.run, []
+        def run(*command, **options):
+            if command[:2] == ("git", "push") and not refused:
+                refused.append(command)
+                (self.root / "README.md").write_text("private\n")
+                self.commit()
+                raise exam.ExamError("no connection")
+            return real(*command, **options)
+        with mock.patch.object(exam, "run", run), self.assertRaisesRegex(exam.ExamError, "no longer the public main"):
+            self.seal()
+        self.assertEqual(self.git("show", "origin/main:README.md"), "one")
+        self.assertIn("attempt", self.git("show", f"origin/main:{exam.LOG}"))
+
+    def test_an_entry_is_committed_alone(self):
+        real = exam.run
+        def run(*command, **options):
+            if command[:2] == ("git", "commit"):
+                (self.root / "README.md").write_text("private\n")
+                self.git("commit", "-qm", "x", "README.md")
+            return real(*command, **options)
+        with mock.patch.object(exam, "run", run), self.assertRaisesRegex(exam.ExamError, "in between"):
+            self.seal(generate=lambda prompt: self.fail("drawn after a foreign commit"))
+        self.assertEqual(self.git("show", "origin/main:README.md"), "one")
+
+    def test_the_question_comes_from_the_committed_prompt_and_model(self):
+        prompts = []
+        def generate(prompt):
+            prompts.append(prompt)
+            return questions()
+        def edit(repo):  # after the check for uncommitted changes
+            (self.exam / "prompt.md").write_text("Write something easy.")
+            self.setup({**SETUP, "limits": {**SETUP["limits"], "data_bytes": 777}})
+        self.seal(generate=generate, deliverable=edit)
+        self.assertIn("sealed exam", prompts[0])
+        self.assertNotIn("777", prompts[0])
+        self.git("checkout", "-q", "exam")
+        self.check()
+        for change in ({"model": "other"}, {"prompt_sha256": exam.digest("Write something easy.")}):
+            self.git("checkout", "-q", "-B", "forged", self.git("rev-parse", "main~3"))
+            self.add_entry("attempt", 1, **{"model": exam.MODEL, "prompt_sha256": exam.digest(prompts[0]), **change})
+            self.commit()
+            self.write_rest()
+            with self.subTest(change), self.assertRaisesRegex(exam.ExamError, "another model or prompt"):
+                exam.check_seal()
+
     def test_a_given_up_question_cannot_be_opened(self):
         self.seal()
         self.tag()
@@ -470,6 +522,17 @@ class Repository(unittest.TestCase):
         with self.assertRaisesRegex(exam.ExamError, "log on main"):
             self.open(move=False)
         self.assertFalse(self.opened.exists())
+
+    def test_a_given_up_exam_is_no_longer_a_result(self):
+        self.seal()
+        self.open()
+        self.push()
+        self.frozen()
+        opened_at = self.git("rev-parse", "HEAD")
+        self.void("hardware changed")
+        self.git("checkout", "-q", opened_at)
+        with self.assertRaisesRegex(exam.ExamError, "log on main"):
+            self.frozen()
 
     def test_only_the_owner_gives_up(self):
         for tty, typed, message in ((False, "3", "terminal"), (True, "yes", "not confirmed"), (True, "3", None)):
@@ -996,7 +1059,8 @@ class Traces(unittest.TestCase):
         Path(folder, "temporary").mkdir()
         with mock.patch.object(exam.Path, "home", lambda: Path(folder)), \
                 mock.patch.object(exam.tempfile, "gettempdir", lambda: str(Path(folder, "temporary"))), \
-                contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()) as out:
+                contextlib.redirect_stderr(io.StringIO()) as self.shown, \
+                contextlib.redirect_stdout(io.StringIO()) as out:
             exam.check_traces(questions(required_behaviours=['"µ" ' + self.TEXT] * 3), since, **options)
         return out.getvalue()
 
@@ -1011,6 +1075,7 @@ class Traces(unittest.TestCase):
         for text in (f"{MARK} driven3", "see https://example.com/spec for it"):
             with self.subTest(text), self.assertRaisesRegex(exam.ExamError, "in 1 files"):
                 self.check(text)
+            self.assertEqual(self.shown.getvalue(), "")  # nobody is led to the text
             self.check(text, names=False)
 
     def test_an_unreadable_folder_is_not_a_pass(self):

@@ -132,8 +132,8 @@ class ExamError(Exception):
     """The message is safe to print and to publish: it never contains question text or a local path."""
 
 
-def load_setup():
-    setup = json.loads((HERE / "setup.json").read_text(encoding="utf-8"))
+def load_setup(text=None):
+    setup = json.loads(text or (HERE / "setup.json").read_text(encoding="utf-8"))
     if set(setup) != {"repository_id", "owner_id", "limits", "floors", "changeable", "frozen"} \
             or set(setup["limits"]) != set(LIMITS) or set(setup["floors"]) != set(FLOORS):
         raise ExamError("setup.json has missing or unknown entries")
@@ -152,7 +152,7 @@ def load_setup():
     return setup
 
 
-def build_prompt(setup, rehearsal=False):
+def build_prompt(setup, template, rehearsal=False):
     names = ", ".join(EXCLUDED)
     values = {
         "limits": "\n".join(f"- {name}: {value}" for name, value in setup["limits"].items()),
@@ -161,10 +161,19 @@ def build_prompt(setup, rehearsal=False):
                     else f"Excluded, together with their variants: {names}."),
         **setup["floors"],
     }
-    text = (HERE / "prompt.md").read_text(encoding="utf-8")
     for name, value in values.items():
-        text = text.replace("{" + name + "}", str(value))
-    return text
+        template = template.replace("{" + name + "}", str(value))
+    return template
+
+
+def committed(rev):
+    """Setup and prompt as they are in a commit, whatever the working tree says meanwhile."""
+    setup = load_setup(run("git", "show", f"{rev}:exam/setup.json"))
+    return setup, build_prompt(setup, run("git", "show", f"{rev}:exam/prompt.md"))
+
+
+def digest(prompt):
+    return hashlib.sha256(prompt.encode()).hexdigest()
 
 
 def ask_claude(prompt):
@@ -278,6 +287,8 @@ def is_excluded(candidate):
 def fits(group, candidate, setup):
     limits, floors = setup["limits"], setup["floors"]
     response = candidate["fastest_response_ns"]  # None when the chip never answers an input
+    answers = (response is not None and candidate["inputs"] + candidate["bidirectional"] > 0
+               and candidate["fastest_response_between"].strip().lower() != "none")
     return (
         all(candidate[pins] <= limits[pins] for pins in ("inputs", "outputs", "bidirectional"))
         and (response is None or response >= limits["min_response_ns"])
@@ -286,7 +297,8 @@ def fits(group, candidate, setup):
         and candidate["shortest_pulse_ns"] * candidate["fastest_toggle_mhz"] <= 500  # half a period
         and candidate["data_bytes"] <= limits["data_bytes"]
         and (group != "driven" or candidate["fastest_toggle_mhz"] >= floors["driven_min_toggle_mhz"])
-        and (group != "followed" or response is not None and response <= floors["followed_max_response_ns"])
+        and candidate["outputs"] + candidate["bidirectional"] > 0
+        and (group != "followed" or answers and response <= floors["followed_max_response_ns"])
         and len(json.dumps(candidate, ensure_ascii=False).encode()) <= CANDIDATE_SIZE
         and all(source["url"].startswith("https://") for source in candidate["sources"])
         and all(len(candidate[key]) >= 3 for key in ("required_behaviours", "pass_conditions"))
@@ -512,13 +524,17 @@ def read_log(rev="HEAD"):
 
 def record(event, **details):
     # Nothing but the entry may be published, also when somebody else commits here during the draw.
-    if persist(run, "git", "ls-remote", "origin", "refs/heads/main").split()[:1] != [run("git", "rev-parse", "HEAD")]:
+    parent = run("git", "rev-parse", "HEAD")
+    if persist(run, "git", "ls-remote", "origin", "refs/heads/main").split()[:1] != [parent]:
         raise ExamError("HEAD is no longer the public main")
     with (ROOT / LOG).open("a", encoding="utf-8", newline="\n") as log:
         log.write(json.dumps({"event": event, **details}) + "\n")
     run("git", "add", "--", LOG)
     run("git", "commit", "-qm", f"Record exam event: {event}", "--", LOG)
-    persist(run, "git", "push", "-q", "origin", "HEAD:main")
+    commit = run("git", "rev-parse", "HEAD")
+    if run("git", "show", "--format=%P", "--name-only", commit).split() != [parent, LOG]:
+        raise ExamError("another commit came in between")
+    persist(run, "git", "push", "-q", "origin", f"{commit}:refs/heads/main")
 
 
 def open_log(repo, check):
@@ -528,19 +544,19 @@ def open_log(repo, check):
     log = read_log()
     last = log[-1]["event"] if log else None
     check(repo, freeze_tag(log if last == "stored" else [*log, {"event": "stored"}]))
-    main = run("git", "ls-remote", "origin", "refs/heads/main").split()[:1]
-    if main != [run("git", "rev-parse", "HEAD")]:
+    main, head = run("git", "ls-remote", "origin", "refs/heads/main").split()[:1], run("git", "rev-parse", "HEAD")
+    if main != [head]:
         # Only entries that a broken connection kept here may be published now.
-        ahead = run("git", "log", "--format=", "--name-only", f"{''.join(main)}..HEAD").split()
+        ahead = run("git", "log", "-m", "--format=", "--name-only", f"{''.join(main)}..{head}").split()
         if set(ahead) != {LOG}:
             raise ExamError("HEAD is not the pushed main")
-        run("git", "push", "-q", "origin", "HEAD:main")
+        run("git", "push", "-q", "origin", f"{head}:refs/heads/main")
     return log, last
 
 
 def seal(repo, generate=ask_claude, trace=check_traces, check=check_repository, deliverable=check_delivery,
          send=send_key):
-    setup = load_setup()
+    load_setup()
     log, last = open_log(repo, check)
     if last == "stored":
         raise ExamError("already sealed")
@@ -550,11 +566,11 @@ def seal(repo, generate=ask_claude, trace=check_traces, check=check_repository, 
     if last == "failed" and exam_files(head) != next(e["files"] for e in reversed(log) if e["event"] == "attempt"):
         raise ExamError("the exam files changed after a failed attempt; only the owner can allow that, with void")
     deliverable(repo)
-    prompt = build_prompt(setup)
+    setup, prompt = committed(head)
     number = 1 + sum(entry["event"] == "attempt" for entry in log)
     # Public before anything is drawn, so that a discarded draw cannot be hidden.
     record("attempt", number=number, commit=head, model=MODEL,
-           prompt_sha256=hashlib.sha256(prompt.encode()).hexdigest(), files=exam_files(head))
+           prompt_sha256=digest(prompt), files=exam_files(head))
     try:
         since = time.time()
         questions = generate(prompt)
@@ -573,7 +589,8 @@ def seal(repo, generate=ask_claude, trace=check_traces, check=check_repository, 
 
 def rehearse(generate=ask_claude, trace=check_traces):
     since = time.time()
-    questions = generate(build_prompt(REHEARSAL, rehearsal=True))
+    template = (HERE / "prompt.md").read_text(encoding="utf-8")
+    questions = generate(build_prompt(REHEARSAL, template, rehearsal=True))
     trace(questions, since, names=False)
     pick, sizes = draw(questions, REHEARSAL, rehearsal=True)
     key, sealed = encrypt(pick)
@@ -618,6 +635,8 @@ def check_seal(rev="HEAD"):
     changed = sorted(path for path in {*now, *attempt["files"]} if now.get(path) != attempt["files"].get(path))
     if changed:
         raise ExamError("changed since the seal: " + ", ".join(changed))
+    if (attempt["model"], attempt["prompt_sha256"]) != (MODEL, digest(committed(attempt["commit"])[1])):
+        raise ExamError("the question was drawn with another model or prompt than the committed one")
     return log, attempt, sealed
 
 
@@ -686,6 +705,7 @@ def frozen(repo, tag, before_opening=False):
         raise ExamError("changed since the freeze: " + ", ".join(changed))
     if not before_opening:
         log, _, sealed = check_seal(tag)
+        check_current(log)
         if not (ROOT / OPENED).exists():
             raise ExamError("opened.json is missing")
         opened = json.loads((ROOT / OPENED).read_text(encoding="utf-8"))
