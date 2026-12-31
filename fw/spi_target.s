@@ -1,5 +1,6 @@
-; SPI target. Four threads run the same code, each with its own copy of the state. They all write the
-; same bits, so the pin follows the first of them: some thread looks at the pins in every clock.
+; SPI target. Threads 0 to 2 run the same code, each with its own copy of the state. They write the same
+; bits, so miso follows the first of them, at most 1 clock after an edge is seen instead of 3. Thread 3
+; only releases miso: a cancelled wait would need one more slot for that.
         .param MODE, 0
         .param LSB, 0
         .assert MODE >= 0 and MODE <= 3, MODE is 0 to 3
@@ -30,10 +31,13 @@ NEXT:
         .thread 2
         jmp main
         .thread 3
-        jmp main
+release:
+        wait CS, 0
+        wait CS, 1, rel MISO
+        jmp release
         .thread 0
 main:   cfg CANCEL, 1 << 5 | CS
-idle:   out REL, r0, 1 << (MISO - uio0)
+idle:
         .if LSB
         mov r2, rev(FIRST, 8) << 8
         .else

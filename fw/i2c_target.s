@@ -10,12 +10,23 @@
         .equ SDAM, 1 << (SDA - uio0)
         .equ SCLM, 1 << (SCL - uio0)
 
+        ; A 50 ns pulse that an input flop catches a clock late passes the longest filter as 4 clocks,
+        ; which is one slot. So every level change is looked at again in the next slot.
+        .macro rise
+up{@}:  wait SCL, 1
+        bpin SCL, 0, up{@}
+        .endm
+        .macro fall
+down{@}: wait SCL, 0
+        bpin SCL, 1, down{@}
+        .endm
+
         .data 0
 MEM:    .space 16
 
         ; r0 = 0, r1 received bits, r2 bits to send, r3 count, r4 r5 links, r6 position
         .thread 0
-        cfg FILTUIO, (SDAM | SCLM) << 8 | 3     ; drops pulses up to 50 ns
+        cfg FILTUIO, (SDAM | SCLM) << 8 | 3
         cfg OD, (SDAM | SCLM) << 8 | SDAM | SCLM
         cfg CANCEL, SCL
         mov r0, 0
@@ -24,13 +35,17 @@ clear:  sub r6, r6, 1
         st r0, r6, MEM
         bne r6, 0, clear
 
-quiet:  wait SCL, 1
+quiet:  rise
         wait SDA, 1, cancel quiet
+        bpin SDA, 0, quiet
 free:   wait SDA, 0, cancel quiet
+        bpin SDA, 1, free
 start:  wait SDA, 1, cancel address
+        bpin SDA, 0, start
         jmp free
 
 address:
+        bpin SCL, 1, start
         jal r5, receive
         beq r1, ADDR << 1, write
         beq r1, ADDR << 1 | 1, read
@@ -51,9 +66,8 @@ store:  jal r5, receive
         jmp store
 
         ; Intent: change sda at least 300 ns after scl started to fall, and within 900 ns.
-acked:  wait SCL, 1
-        wait SCL, 0
-        nop
+acked:  rise
+        fall
         nop
         nop
         out REL, r0, SDAM
@@ -62,15 +76,13 @@ acked:  wait SCL, 1
 read:   out UIO, r0, SDAM
         ld r2, r6, MEM
         shl r2, r2, 8
-        wait SCL, 1
-        wait SCL, 0
-        nop
+        rise
+        fall
         nop
 more:   mov r3, 8
 send:   wait ONE, 1, outl SDA r2
-        wait SCL, 1
-        wait SCL, 0
-        nop
+        rise
+        fall
         sub r3, r3, 1
         bne r3, 0, send
         out REL, r0, SDAM
@@ -83,16 +95,28 @@ send:   wait ONE, 1, outl SDA r2
         bnone r1, 1, more
         jmp quiet
 
-        ; Shifts bits into r1 and returns with scl low. Leaves for good on START or STOP.
+        ; Shifts r3 bits into r1 and returns with scl low. Leaves for good on START or STOP.
 receive:
         mov r1, 0
         mov r3, 8
-bit:    wait SCL, 1, inl r1 SDA
-        bany r1, 1, one
-        wait SDA, 1, cancel next
-        jmp free
-one:    wait SDA, 0, cancel next
-        jmp start
-next:   sub r3, r3, 1
+bit:    rise
+look:   bpin SDA, 1, look1
+        bpin SDA, 1, look
+        shl r1, r1, 1
+        sub r3, r3, 1
+zero:   wait SDA, 1, cancel zeroend
+        bpin SDA, 0, zero
+        jmp free                        ; STOP
+zeroend:
+        bpin SCL, 1, zero
+        bne r3, 0, bit
+        jmp r5
+look1:  bpin SDA, 0, look
+        wait ONE, 1, inl r1 ONE
+        sub r3, r3, 1
+one:    wait SDA, 0, cancel oneend
+        bpin SDA, 1, one
+        jmp start                       ; START
+oneend: bpin SCL, 1, one
         bne r3, 0, bit
         jmp r5

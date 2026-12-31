@@ -1,4 +1,5 @@
-; UART echo. Thread 0 samples rx, thread 1 checks characters, thread 2 sends.
+; UART echo. Thread 0 samples rx, thread 2 checks characters, threads 1 and 3 send the same bits 2
+; clocks apart, so tx edges are at most 1 clock late instead of 3.
         .param CLK, 60000000
         .param BAUD, 115200
         .param PARITY, 0        ; 0 none, 1 even, 2 odd
@@ -13,22 +14,30 @@
         .assert PARITY >= 0 and PARITY <= 2, PARITY is 0, 1 or 2
         .assert STOP == 1 or STOP == 2, STOP is 1 or 2
         .equ NB, 8 + (PARITY != 0)
-        ; Each bit is the majority of three samples D apart: a pulse shorter than D cannot flip it.
-        .equ D, max(8, round(P, 8))
+        ; Each bit is the majority of three samples D apart, near its middle. Samples in three slots
+        ; in a row need no change of r7, so the code moves it by GAP.
+        .equ D, (P < 128) * 4 + (P >= 128) * round(P, 16)
+        .equ GAP, D * (D >= 8)
 
-        .equ RAWN, 8            ; ring thread 0 -> 1; an empty entry is 0
-        .equ TXN, 64            ; ring thread 1 -> 2; an empty entry is 0
+        .equ RAWN, 8            ; ring thread 0 -> 2; an empty entry is 0
+        .equ TXN, 64            ; ring thread 2 -> 1; an empty entry is 0
 
         .data 0
 MAJ:    .word 0, 0, 0, 1, 0, 1, 1, 1
 RAW:    .space RAWN
 TXQ:    .space TXN
+WHEN:   .space 1                ; start time and bits of the next frame for thread 3
+WORD:   .space 1
 
         .macro sample r
         wait TIME, 1, inl {r} RX
-        add r7, r7, D
+        .if GAP
+        add r7, r7, GAP
+        .endif
         wait TIME, 1, inl {r} RX
-        add r7, r7, D
+        .if GAP
+        add r7, r7, GAP
+        .endif
         wait TIME, 1, inl {r} RX
         .endm
 
@@ -43,7 +52,7 @@ idle:   wait RX, 1              ; after a low stop bit this waits for the line t
         in r7, NOW
         add r7, r7, P / 2 - D - 6       ; about 6 clocks passed between the pad edge and NOW
         sample r2
-        add r7, r7, P - 2 * D
+        add r7, r7, P - 2 * GAP
         and r3, r2, 7
         ld r3, r3, MAJ
         bne r3, 0, idle         ; false start
@@ -51,7 +60,7 @@ idle:   wait RX, 1              ; after a low stop bit this waits for the line t
         add r6, r6, 1
         and r6, r6, RAWN - 1
 bit:    sample r2
-        add r7, r7, P - 2 * D
+        add r7, r7, P - 2 * GAP
         and r3, r2, 7
         ld r3, r3, MAJ
         shl r4, r4, 1
@@ -59,7 +68,7 @@ bit:    sample r2
         blt r4, r5, bit
         jmp stop
 
-        .thread 1
+        .thread 2
         mov r0, 0
         mov r6, RAWN
 clear1: sub r6, r6, 1
@@ -76,12 +85,18 @@ check:  ld r1, r6, RAW
         ld r2, r2, MAJ
         shr r1, r1, 3
         bne r2, 0, framed
-        beq r1, r5, isbreak     ; every bit was 0, stop bit included
+        beq r1, r5, zeros     ; every bit was 0, stop bit included
 error:  in r2, UO
         xor r2, r2, ERR
         out UO, r2, ERR
         jmp check
-isbreak:
+zeros:
+        .if PARITY == 0         ; a BREAK is low for 11 bit times: look at one more
+        in r7, NOW
+        add r7, r7, P - D - 48  ; about 48 clocks passed since the last stop sample
+        wait TIME, 1
+        bpin RX, 1, error
+        .endif
         in r2, UO
         xor r2, r2, BRK
         out UO, r2, BRK
@@ -109,7 +124,7 @@ framed:
         and r4, r4, TXN - 1
         jmp check
 
-        .thread 2
+        .thread 1
         mov r0, 0
         mov r6, TXN
 clear2: sub r6, r6, 1
@@ -118,8 +133,10 @@ clear2: sub r6, r6, 1
 empty:  ld r1, r6, TXQ
         beq r1, 0, empty
         in r7, NOW
-        add r7, r7, 24          ; the slot of the first send
-load:   st r0, r6, TXQ
+        add r7, r7, 48          ; time for thread 3 to pick the frame up
+load:   st r7, r0, WHEN
+        st r1, r0, WORD
+        st r0, r6, TXQ
         add r6, r6, 1
         and r6, r6, TXN - 1
         mov r3, 1 + NB + STOP
@@ -131,3 +148,17 @@ send:   wait TIME, 1, outr TX r1
         bne r1, 0, load
         wait TIME, 1
         jmp empty
+
+        .thread 3
+        mov r0, 0
+        st r0, r0, WORD
+follow: ld r1, r0, WORD
+        beq r1, 0, follow
+        ld r7, r0, WHEN
+        st r0, r0, WORD
+        mov r3, 1 + NB + STOP
+send3:  wait TIME, 1, outr TX r1
+        add r7, r7, P
+        sub r3, r3, 1
+        bne r3, 0, send3
+        jmp follow
