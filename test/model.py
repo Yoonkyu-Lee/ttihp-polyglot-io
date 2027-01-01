@@ -187,7 +187,6 @@ class Model:
         self.strict = strict
         self.program = [None] * 1024
         self.data = [UNKNOWN] * 1024
-        self.regs = [[UNKNOWN] * 8 for _ in range(4)]
         self.load(program, data)
         self.reset()
 
@@ -198,6 +197,8 @@ class Model:
         self.data[:len(data)] = [word & MASK for word in data]
 
     def reset(self):
+        # Reset and loading: only the memories retain defined contents.
+        self.regs = [[UNKNOWN] * 8 for _ in range(4)]
         self.pc = [0, 256, 512, 768]
         self.ports = [Port() for _ in range(4)]
         self.cancel = [0] * 4
@@ -301,10 +302,13 @@ class Model:
             if fn != 11:
                 r[rd] = _alu(fn, a, b)
         elif op == 3:
+            self._known(a, "load address", 1023)
             r[rd] = UNKNOWN if a >> 16 & 1023 else self.data[(a + target) & 1023]
         elif op == 4:
             addr = self._known(a, "store address", 1023)
-            self.data[(addr + target) & 1023] = r[w >> 19 & 7]
+            value = r[w >> 19 & 7]
+            self._known(value, "store data")
+            self.data[(addr + target) & 1023] = value
         elif op == 5:
             src = w & 7
             if src < 6:

@@ -11,12 +11,13 @@ import auto_mutations as auto
 from coincidence import collisions, open_rx, scheduled_bits
 from events import EVENTS, IMPOSSIBLE, PAIRS, observe, pair
 from lockstep import Mismatch, reference
-from mutations import coincidence_faults
+from model import UNKNOWN
+from mutations import EQUIVALENT, coincidence_faults
 from stimulus import IDLE, Observed, cfg, reset_writes, sched
 
 
 class CoincidenceTest(unittest.TestCase):
-    def test_last_write_survives_but_reset_slot_and_later_do_not_execute(self):
+    def test_only_memory_survives_and_the_first_reset_slot_does_not_execute(self):
         seen = set()
         for case in reset_writes():
             _, op, t, delta = case.name.split("_")
@@ -24,13 +25,13 @@ class CoincidenceTest(unittest.TestCase):
             seen.add((op, t, delta))
             with self.subTest(op=op, thread=t, reset_minus_write=delta):
                 m = reference(case).model
-                before, after = {"ST": (0x81+t, 0x55), "LD": (0x55, 0x81+t),
-                                 "MOV": (0x55, 1)}[op]
-                expected = after if delta > 0 else before
-                self.assertEqual(m.uo, expected)
-                self.assertEqual(m.regs[t][1], expected)
-                self.assertEqual(m.data[t], expected if op == "ST" else 0x81+t)
+                expected = 0x55 if op == "ST" and delta > 0 else 0x81+t
+                self.assertEqual(m.data[t], expected)
+                self.assertEqual(m.uo, expected if op == "ST" else 255)
+                self.assertEqual(m.hits[op], int(delta > 0) + int(op == "MOV"))
                 self.assertEqual(m.hits[f"reset.{op}.{t}"], int(delta == 0))
+                if op != "ST":
+                    self.assertEqual(m.regs, [[UNKNOWN]*8]*4)
         self.assertEqual(seen, set(product(("MOV", "LD", "ST"), range(4), range(-1, 3))))
 
     def test_schedule_does_not_insert_a_bit_or_change_any_subsequent_deadline(self):
@@ -109,6 +110,8 @@ class CoincidenceTest(unittest.TestCase):
 
     def test_each_boundary_has_independent_edits(self):
         faults = coincidence_faults()
+        self.assertEqual(set(EQUIVALENT), {"reset.write", "reset.drain"})
+        self.assertTrue(all(EQUIVALENT.values()))
         self.assertEqual(Counter(f.name.split(".")[0] for f in faults),
                          {"reset": 3, "sched": 3, "open": 3})
         self.assertEqual(len({(f.file, f.before, f.after) for f in faults}), len(faults))

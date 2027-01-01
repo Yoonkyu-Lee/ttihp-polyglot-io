@@ -22,7 +22,8 @@ from port_stimulus import (cross, gate_history, gated, inactive, long_periods, p
                            port_restart, routing, rx_config, sticky, top_period, turnaround, words)
 from stimulus import (BOUNDARIES, CORE, PORT, Observed, ResetSync, controls, core, deadlines,
                       directed, filters, flow, interleaved, links, masks, mixed, pin_conditions, ports,
-                      loader_edges, reset, reset_writes, resize_filter, serial, straight, wait_edges)
+                      count_loader_edges, loader_boundaries, loader_edges, reset, reset_writes,
+                      resize_filter, serial, straight, wait_edges)
 
 TEST = Path(__file__).resolve().parent
 ROOT = TEST.parent
@@ -141,6 +142,7 @@ def check_words(path, expected, width, context):
 class Trace:
     def __init__(self, program, data, load=False, observe=False):
         self.program, self.data, self.load = program, data, load
+        self.check_program = load
         self.records = bytearray()
         cls = Observed if observe else Model
         self.model = cls([], []) if load else cls(program, data)
@@ -162,12 +164,13 @@ class Trace:
 
     def compare(self, image, context, regs=None, *, timeout=None):
         cycles = len(self.records)//6
+        check_program = self.check_program or self.model.program != self.program
         with scratch() as work:
             args = ["vvp", "-n", str(image), f"+cycles={cycles}"]
             if self.load:
                 args.append("+serial")
             else:
-                if self.model.program != self.program:
+                if check_program:
                     args.append("+reload")
                 for name, words in (("program", self.program), ("data", self.data)):
                     (work / (name+".hex")).write_text("".join(f"{x:x}\n" for x in words))
@@ -189,7 +192,7 @@ class Trace:
             if f"COMPLETE {cycles} {checked}" not in log.splitlines() or "ERROR:" in log:
                 raise RuntimeError(f"{context} incomplete RTL run: {log[-500:]}")
             check_words(work / "result.mem", self.model.data, 16, context)
-            if self.load or self.model.program != self.program:
+            if check_program:
                 check_words(work / "result.prog", self.model.program, 32, context)
             if regs:
                 check_words(work / "result.regs", sum(self.model.regs, []), 16, context)
@@ -199,6 +202,9 @@ class Trace:
 def reference(case):
     trace = Trace(case.program, case.data, case.serial, observe=True)
     if case.prelude:
+        # Booting in run mode must not write SRAM even on a complete strobe train.
+        trace.check_program = True
+        count_loader_edges(case.prelude, trace.model.hits)
         for record in case.prelude:
             trace.step(*record)
         for record in reset():
@@ -246,6 +252,8 @@ def cases(seeds, no_ports=False, include_serial=True):
         if not no_ports or case.name in ("filter", "threshold", "actions"):
             yield seeds[0], case
     if include_serial:
+        for case in loader_boundaries():
+            yield seeds[0], case
         yield seeds[0], loader_edges(seeds[0])
         yield seeds[0], core(seeds[0], load=True)
     for case in reset_writes():

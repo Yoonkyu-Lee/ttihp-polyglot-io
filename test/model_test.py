@@ -64,15 +64,40 @@ class ResetTest(unittest.TestCase):
         self.assertEqual((m.program[:2], m.data[1023], m.load_address),
                          ([0xabcdef01, 0x87654321], 0xabcd, 1))
 
-    def test_reset_outputs_config_preserves_registers_and_memory(self):
+    def test_reset_outputs_config_and_registers_preserves_only_memory(self):
         m = chip(0x1005007a, wait(3), wait(3, pin=16), cfg(2, 0xffff), cfg(4, 0x8000))
         m.data[991] = 0x1234
         self.assertEqual(through(m, 19), (254, 0, 1))
+        self.assertEqual(m.regs[0][0], 122)
+        for t in range(4):
+            m.regs[t][:] = [t*8+i for i in range(8)]
         for _ in range(8):
             self.assertEqual(m.step(0, 0, False), (255, 0, 0))
+            self.assertEqual(m.regs, [[UNKNOWN]*8]*4)
         self.assertEqual((m.now, m.od, m.ports[0].tx, m.ports[0].flags), (0, 0, 0, 4))
-        self.assertEqual((m.regs[0][0], m.data[991], m.program[0]), (122, 0x1234, 0x1005007a))
-        self.assertEqual(m.regs[0][1], UNKNOWN)
+        self.assertEqual((m.data[991], m.program[0]), (0x1234, 0x1005007a))
+
+    def test_pre_reset_register_cannot_feed_pins_memory_or_control_flow(self):
+        for op, use in ((0x60000101, "pin 16"), (0x32000000, "load address"),
+                        (0x40080000, "store address"), (0x40400000, "store data"),
+                        (0x70040004, "branch")):
+            with self.subTest(use=use):
+                m = chip(0x12050000, op)  # Only r1 is written on the second boot.
+                m.regs[0][0] = 0
+                m.data[0] = 0x1234
+                m.step(rst_n=False)
+                with self.assertRaisesRegex(Undefined, use):
+                    through(m, 7)
+                self.assertEqual(m.data[0], 0x1234)
+
+    def test_first_rising_strobe_at_zero_shifts_exactly_once(self):
+        for edge in (-1, 0, 1, 2):
+            m = Model()
+            for n in range(-8, 6):
+                m.step(129 | (2 if edge <= n+1 < edge+2 else 0), 0, n >= 0)
+                if n >= 0:
+                    expected = int(0 <= edge <= n)
+                    self.assertEqual((m.load_bits, m.load_word), (expected, expected), (edge, n))
 
     def test_serial_msb_boundary_low_half_and_restart(self):
         m = Model()
@@ -212,8 +237,12 @@ class CoreTest(unittest.TestCase):
 
     def test_unknown_load_store_and_masked_bits(self):
         m = chip(0x10050000, 0x32000000, 0x40080001, 0x024600ff, 0x60400100)
+        with self.assertRaisesRegex(Undefined, "store data"):
+            through(m, 11)
+        m.strict = False
         through(m, 15)
         self.assertEqual((m.data[1], m.regs[0][1]), (UNKNOWN, 0x00ff0000))
+        m.strict = True
         with self.assertRaisesRegex(Undefined, "pin 8"):
             through(m, 19)
         m = chip(wait(1, pin=25), 0x60000100)

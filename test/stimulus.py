@@ -3,6 +3,7 @@
 from collections import Counter
 from copy import copy
 from dataclasses import dataclass
+from itertools import product
 from random import Random
 
 from events import PAIRS, observe, requests
@@ -130,23 +131,82 @@ def loader_edges(seed):
                 [(0, 0)]*40, prelude=tuple(records))
 
 
+STROBE_SLOTS = (-1, 0, 1, 2)
+
+
+def loader_boundaries():
+    """Slot n uses the pad sampled one clock earlier, with no filter."""
+    program = IDLE.copy()
+    program[0], program[3] = wait(3, 16), wait(3, 19)
+    for mode, rising, slot, msb in product((0, 1), (True, False), STROBE_SLOTS, (0, 1)):
+        word = 0x80040003 if msb else 0x100500a5
+        # Reset and loading: UI7 changes in slots -1..2 would violate
+        # the 8 low / 4 released sample hold. Switch exactly at its limits.
+        other = (1-mode) << 7
+        records = [(0, 0, True)]*4 + [(other, 0, True)]*6
+        # The pad sample at i=0 releases rst_n and reaches the loader in
+        # logical clock 0. A rise at -1 must not supply the first bit.
+        first = slot if rising and slot >= 0 else slot + (4 if rising else 2)
+        for i in range(-8, first+32*4+3):
+            pin7 = mode << 7 if i < 4 else other
+            if i < first-1:
+                strobe = slot <= i < slot+2 if rising else -6 <= i < slot
+                data = 1-msb
+            else:
+                k, phase = divmod(i-first+1, 4)
+                strobe = k < 32 and phase in (1, 2)
+                data = word >> (31-k) & 1 if k < 32 else 0
+            records.append((pin7 | strobe << 1 | data, 0, i >= 0))
+        edge = "rise" if rising else "fall"
+        yield Case(f"loader_{mode}_{edge}_{slot}_{msb}", program, [0]*1024,
+                   [(0, 0)]*24, prelude=tuple(records))
+
+
+def count_loader_edges(records, hits):
+    """Measure real pad transitions relative to the first sampled high rst_n."""
+    for r in range(9, len(records)-4):
+        if not records[r][2] or records[r-1][2]:
+            continue
+        window = records[r-8:r+4]
+        if any(v[2] for v in window[:8]) or not all(v[2] for v in window[8:]):
+            continue
+        mode = records[r][0] >> 7
+        if any(ui >> 7 != mode for ui, _, _ in window):
+            continue
+        if records[r-9][0] >> 7 != mode:
+            hits[f"loader.setup.{mode}"] += 1
+        if records[r+4][0] >> 7 != mode:
+            hits[f"loader.hold.{mode}"] += 1
+        for slot in STROBE_SLOTS:
+            i = r+slot
+            a, b, c, d, e = (v[0] for v in records[i-2:i+3])
+            if (a ^ b) & 2 or not (b ^ c) & 2 or (c ^ d) & 2:
+                continue
+            if c & 2 and ((b ^ c) | (d ^ c) | (e ^ c)) & 1:
+                continue
+            edge = "rise" if c & 2 else "fall"
+            hits[f"loader.{mode}.{edge}.{slot}"] += 1
+
+
 def reset_writes():
     """Move the first logical reset clock across a write in each execution slot."""
     for t in range(4):
         base = 256*t
         for op, code, resume in (
-            ("MOV", [mov(1, 0x55), mov(1, 1)], [out(1)]),
-            ("LD", [mov(7, 0), mov(1, 0x55), 0x33c00000 | t], [out(1)]),
-            ("ST", [mov(7, 0), mov(1, 0x55), log_word(7, 1, t)], [0x33c00000 | t, out(1)]),
+            ("MOV", [mov(1, 0x55), mov(1, 1)], []),
+            ("LD", [mov(7, 0), mov(1, 0x55), 0x33c00000 | t], []),
+            ("ST", [mov(7, 0), mov(1, 0x55), log_word(7, 1, t)],
+             [mov(7, 0), 0x33c00000 | t, out(1)]),
         ):
-            # UI0 selects the second entry. No initialization is repeated.
+            # UI0 selects the second entry. Only memory survives. Rebuild
+            # the address before reading the store back at the pins.
             words = [0x7c010000 | (base+1+len(code)), *code, *resume]
             program = IDLE.copy()
             program[base:base+len(words)] = words
             write = 3+t+4*len(code)
             for delta in (-1, 0, 1, 2):
                 # The first low pad sample still executes. The next clock is reset.
-                yield Case(f"rst_{op}_{t}_{delta}", program, [0x81+t]*1024, [(1, 0)]*18,
+                yield Case(f"rst_{op}_{t}_{delta}", program, [0x81+t]*1024, [(1, 0)]*22,
                            prelude=((0, 0, True),)*(write+delta-1))
 
 
@@ -377,6 +437,9 @@ def required_boundaries():
 
 BOUNDARIES = required_boundaries()
 BOUNDARIES.update(f"reset.{op}.{t}" for t in range(4) for op in ("LD", "MOV", "ST"))
+BOUNDARIES.update(f"loader.{mode}.{edge}.{slot}"
+                  for mode, edge, slot in product((0, 1), ("rise", "fall"), STROBE_SLOTS))
+BOUNDARIES.update(f"loader.{limit}.{mode}" for limit, mode in product(("setup", "hold"), (0, 1)))
 
 def mixed(seed):
     rng = Random(seed ^ 0x1024)

@@ -12,10 +12,44 @@ from lockstep import (Mismatch, ReplayTimeout, Trace, cases, check_words, compil
                       reference, replay_timeout, retired_by_thread, scratch)
 from port_stimulus import gated, long_periods, port_races, port_restart, rx_config, words
 from stimulus import (BOUNDARIES, COND, CORE, IDLE, PORT, controls, core, directed, filters,
-                      interleaved, mixed, pin_conditions, resize_filter, straight, wait)
+                      interleaved, loader_boundaries, mixed, pin_conditions, resize_filter,
+                      straight, wait)
 
 
 class StimulusTest(unittest.TestCase):
+    def test_loader_edges_straddle_release_and_obey_pad_holds(self):
+        seen = set()
+        for c in loader_boundaries():
+            _, mode, kind, slot, msb = c.name.split("_")
+            mode, slot, msb = int(mode), int(slot), int(msb)
+            self.assertIn(slot, (-1, 0, 1, 2))
+            self.assertIn(kind, ("rise", "fall"))
+            self.assertIn((mode, msb), ((0, 0), (0, 1), (1, 0), (1, 1)))
+            seen.add((mode, kind, slot, msb))
+            ui, _, rst = zip(*c.prelude)
+            release = rst.index(True, rst.index(False))
+            self.assertEqual(rst[release-8:release], (False,)*8)
+            self.assertEqual([v >> 7 for v in ui[release-9:release+5]],
+                             [1-mode]+[mode]*12+[1-mode])
+            clock = [v >> 1 & 1 for v in ui]
+            at = release+slot
+            self.assertEqual(clock[at-2:at+2], [0, 0, 1, 1] if kind == "rise" else [1, 1, 0, 0])
+            for i in range(1, len(clock)):
+                if clock[i] != clock[i-1]:
+                    self.assertEqual(clock[i-2:i+2], [clock[i-1]]*2+[clock[i]]*2)
+                    if clock[i]:
+                        self.assertEqual(len({v & 1 for v in ui[i-1:i+3]}), 1)
+            trace = reference(c)
+            m = trace.model
+            self.assertTrue(trace.check_program)
+            self.assertEqual(m.hits[f"loader.{mode}.{kind}.{slot}"], 1)
+            self.assertEqual(m.program[0], (0x80040003 if msb else 0x100500a5)
+                             if mode else 0x96338000)
+            self.assertEqual(m.uo, (0xf7 if msb else 0xff) if mode else 0xfe)
+            self.assertEqual(m.program[1:], c.program[1:])
+            self.assertEqual(m.data, c.data)
+        self.assertEqual(len(seen), 32)
+
     def test_external_reset_assertion_and_release_each_take_one_clock(self):
         code = IDLE.copy()
         code[0] = 0x96338000  # WAIT ONE, drive UO0 LOW

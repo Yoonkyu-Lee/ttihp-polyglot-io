@@ -187,6 +187,13 @@ def boundary_faults():
         change("loader.bit", "count[4:0] == 5'd31", "count[4:0] == 5'd30", "serial", "loader.v"),
         change("loader.wrap", "count <= count + 16'd1;",
                "count <= count == 65535 ? count : count + 16'd1;", "serial", "loader.v"),
+        change("loader.first", "wire strobe = load & ui1",
+               "reg was_reset; always @(posedge clk) was_reset <= rst;\n"
+               "  wire strobe = load & ~was_reset & ui1", "loader_1_rise_0_1", "loader.v"),
+        change("loader.history", "ui1_prev <= ui1;", "ui1_prev <= ~rst & ui1;",
+               "loader_1_rise_-1_0", "loader.v"),
+        change("loader.mode", "wire strobe = load & ui1", "wire strobe = load & ui7 & ui1",
+               "loader_1_rise_2_0", "loader.v"),
     ]
 
 
@@ -298,6 +305,14 @@ def port_faults():
     ]
 
 
+# docs/isa.md Reset and loading (aee6c8d). Still run each edit. A visible
+# effect would disprove the classification and must fail the campaign.
+EQUIVALENT = {
+    "reset.write": "An extra LOGIC write during reset affects only an undefined register.",
+    "reset.drain": "Dropping pending writeback under reset affects only undefined registers.",
+}
+
+
 def coincidence_faults():
     return [
         Fault("reset.store", "rst_ST_0_0", "core.v", "data_we   = op3 == ST;",
@@ -377,13 +392,23 @@ def main(argv=None):
         validate(faults, args.no_ports)
     except ValueError as error:
         sys.exit(str(error))
-    survivors = []
+    survivors, equivalents, unexpected = [], [], []
     for name, details in evaluate(faults, args.seed, args.regs, args.rev, args.no_ports):
+        if name in EQUIVALENT:
+            if details:
+                unexpected.append(name)
+                print("UNEXPECTED MISMATCH", name, details, flush=True)
+            else:
+                equivalents.append(name)
+                print("EQUIVALENT", name, EQUIVALENT[name], flush=True)
+            continue
         if not details:
             survivors.append(name)
         print("DETECTED" if details else "SURVIVED", name, details or "", flush=True)
-    print(f"detected={len(faults)-len(survivors)}/{len(faults)} equivalent=0 survived={survivors}")
-    return int(bool(survivors))
+    distinguishable = len(faults)-len(equivalents)-len(unexpected)
+    print(f"detected={distinguishable-len(survivors)}/{distinguishable} equivalent={len(equivalents)} "
+          f"survived={survivors} unexpected={unexpected}")
+    return int(bool(survivors or unexpected) or not distinguishable)
 
 
 if __name__ == "__main__":
