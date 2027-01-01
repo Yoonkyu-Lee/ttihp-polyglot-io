@@ -20,7 +20,8 @@
   "CLOCK_PERIOD": 16.667,
 
   "//": "Hold slack margin - Increase them in case you are getting hold violations.",
-  "PL_RESIZER_HOLD_SLACK_MARGIN": 0.1,
+  "//": "실험: with 0.1 the routed chip kept 0.0003 ns of hold slack in the fast corner; 0.15, 0.2 and 0.25 all kept about 0.09. 추론: 0.2 leaves room for RTL changes.",
+  "PL_RESIZER_HOLD_SLACK_MARGIN": 0.2,
   "GRT_RESIZER_HOLD_SLACK_MARGIN": 0.05,
 
   "//": "RUN_LINTER, LINTER_INCLUDE_PDK_MODELS - Disabling the linter is not recommended!",
@@ -98,6 +99,23 @@
   "//": "The SRAM outputs may drive only 0.064 pF and its inputs have a slew limit. The limits stay; repair aims further below them (default 20 %).",
   "DESIGN_REPAIR_MAX_CAP_PCT": 60,
   "DESIGN_REPAIR_MAX_SLEW_PCT": 60,
+
+  "//": "Hold buffers go in after that repair and can drive long SRAM input wires, so repair once more after global routing.",
+  "RUN_POST_GRT_DESIGN_REPAIR": 1,
+  "GRT_DESIGN_REPAIR_MAX_CAP_PCT": 60,
+  "GRT_DESIGN_REPAIR_MAX_SLEW_PCT": 60,
+
+  "//": "kOhm/um and pF/um. 실험: the PDK leaves this empty, and the repair after global routing then counts wires as 0 and inserts nothing.",
+  "//": "측정: Metal2-4 capacitance fitted to this design's extracted nets; the tech LEF gives about 0.92e-4. The rest is from the tech LEF. Sign-off timing uses extraction, not these.",
+  "LAYERS_RC": {
+    "*": {
+      "Metal1": { "res": 0.00084375, "cap": 0.000068784 },
+      "Metal2": { "res": 0.000515, "cap": 0.00015 },
+      "Metal3": { "res": 0.000515, "cap": 0.000178 },
+      "Metal4": { "res": 0.000515, "cap": 0.000132 },
+      "TopMetal1": { "res": 0.000012805, "cap": 0.00011085 }
+    }
+  },
 
   "//": "Configuration docs: https://librelane.readthedocs.io/en/latest/reference/configuration.html",
 
