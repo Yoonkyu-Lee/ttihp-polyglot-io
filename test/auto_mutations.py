@@ -245,15 +245,28 @@ def campaign(rev, seed, regs, jobs):
             traces.append((case.name, reference(case)))
         first = ("interleaved", "between_edges", "ports", "mixed", "races", "gated", "core", "filters",
                  "restart", "loader_edges", "cross", "gate_history", "routing", "sticky")
+        # Avoid dozens of process launches on single-instruction probes before
+        # the short programs that exercise many different instructions.
         traces.sort(key=lambda pair: first.index(pair[0]) if pair[0] in first else
-                    len(first)+len(pair[1].records))
+                    len(first)+len(pair[1].records)+6000*pair[0].startswith("rst_"))
+        clean = []
         for name, trace in traces:
-            trace.compare(baseline, "baseline "+name, regs, timeout=remaining(deadline))
-        print(f"baseline={len(traces)} elapsed={time.monotonic()-started:.1f}s", flush=True)
+            try:
+                trace.compare(baseline, "baseline "+name, regs, timeout=remaining(deadline))
+            except Mismatch as error:
+                # A discrepancy already present without the edit is not a kill.
+                print("BASELINE FAIL", error, flush=True)
+            else:
+                clean.append((name, trace))
+        failed = len(traces)-len(clean)
+        print(f"baseline={len(clean)}/{len(traces)} mismatches={failed} "
+              f"elapsed={time.monotonic()-started:.1f}s", flush=True)
+        if not clean:
+            return 1
         totals = Counter()
         counts = {}
         with ThreadPoolExecutor(max_workers=jobs) as pool:
-            pending = {pool.submit(run_edit, e, src, lines, traces, regs, deadline): e for e in mutants}
+            pending = {pool.submit(run_edit, e, src, lines, clean, regs, deadline): e for e in mutants}
             try:
                 for i, task in enumerate(as_completed(pending, timeout=remaining(deadline)), 1):
                     e = pending[task]
@@ -276,5 +289,5 @@ def campaign(rev, seed, regs, jobs):
                   f"detected={c['detected']+c['assertion']} sram_assertions={c['assertion']} "
                   f"equivalent={c['equivalent']} unclassified={c['survived']} timeout={c['timeout']}")
         print(f"elapsed={time.monotonic()-started:.1f}s")
-        return int(not totals["detected"] or totals["survived"] > 0 or totals["timeout"] > 0 or
+        return int(failed > 0 or not totals["detected"] or totals["survived"] > 0 or totals["timeout"] > 0 or
                    totals.total() != len(mutants))

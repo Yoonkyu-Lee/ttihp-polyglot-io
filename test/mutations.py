@@ -298,6 +298,27 @@ def port_faults():
     ]
 
 
+def coincidence_faults():
+    return [
+        Fault("reset.store", "rst_ST_0_0", "core.v", "data_we   = op3 == ST;",
+              "data_we   = run[2] & ir3[31:28] == ST;"),
+        Fault("reset.write", "rst_MOV_3_0", "core.v", "wen4 <= wen3;",
+              "wen4 <= wen3 | (rst & run[2] & ir3[31:28] == LOGIC);"),
+        Fault("reset.drain", "rst_MOV_3_1", "core.v", "if (wen5) rf", "if (wen5 & ~rst) rf"),
+        Fault("sched.pause", "sched_bits", "port.v", "else if (active) timer",
+              "else if (active & ~fire) timer"),
+        Fault("sched.restart", "sched_bits", "port.v", "else if (active) timer <= timer - 16'd1;",
+              "else if (active) timer <= fire ? tper : timer - 16'd1;"),
+        Fault("sched.msb", "sched_bits", "port.v", "tx_msb ? at - 4'd1",
+              "tx_msb ? at - {3'd0, ~fire}"),
+        Fault("open.sample", "open_rx", "port.v", "rx_ext ? rx_sel :", "rx_ext ? rx_sel & was_open :"),
+        Fault("open.start", "open_rx", "port.v", "rx_sel & ~rx_ext & ~running",
+              "rx_sel & was_open & ~rx_ext & ~running"),
+        Fault("open.stamp", "open_rx", "port.v", "else if (~rx_reset & (start",
+              "else if (was_open & ~rx_reset & (start"),
+    ]
+
+
 def validate(faults, no_ports):
     names = {fault.name for fault in faults}
     rules = CORE_RULES if no_ports else CORE_RULES | PORT_RULES
@@ -349,6 +370,7 @@ def main(argv=None):
         from auto_mutations import campaign
         return campaign(args.rev, args.seed, args.regs, args.jobs)
     faults = core_faults() + boundary_faults()
+    faults += [f for f in coincidence_faults() if not args.no_ports or f.file == "core.v"]
     if not args.no_ports:
         faults += port_faults()
     try:

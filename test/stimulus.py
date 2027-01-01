@@ -1,9 +1,11 @@
 """ISA-only stimulus and dynamic coverage. All times are execution clocks."""
 
 from collections import Counter
+from copy import copy
 from dataclasses import dataclass
 from random import Random
 
+from events import PAIRS, observe, requests
 from model import Model
 
 NOP = 0xf0000000
@@ -37,6 +39,7 @@ port.restart port.restarted_flags tx.word16 rx.word16
 tx.256 tx.4096 rx.256 rx.4096
 """.split())
 PORT.update(f"full_cfg.{i}" for i in range(9))
+PORT.update(PAIRS)
 
 
 def serial(words):
@@ -103,7 +106,7 @@ class Case:
     serial: bool = False
     restart: bool = False
     restart_at: int = 253
-    reload: tuple = ()
+    prelude: tuple = ()  # Optional first run, followed by another synchronized reset.
 
 
 def loader_edges(seed):
@@ -124,7 +127,27 @@ def loader_edges(seed):
             records.append((ui | rng.randrange(64) << 2, rng.randrange(256), True))
     records.extend([(0, 0, True)]*6)
     return Case("loader_edges", program, [rng.randrange(65536) for _ in program],
-                [(0, 0)]*40, reload=tuple(records))
+                [(0, 0)]*40, prelude=tuple(records))
+
+
+def reset_writes():
+    """Move the first logical reset clock across a write in each execution slot."""
+    for t in range(4):
+        base = 256*t
+        for op, code, resume in (
+            ("MOV", [mov(1, 0x55), mov(1, 1)], [out(1)]),
+            ("LD", [mov(7, 0), mov(1, 0x55), 0x33c00000 | t], [out(1)]),
+            ("ST", [mov(7, 0), mov(1, 0x55), log_word(7, 1, t)], [0x33c00000 | t, out(1)]),
+        ):
+            # UI0 selects the second entry. No initialization is repeated.
+            words = [0x7c010000 | (base+1+len(code)), *code, *resume]
+            program = IDLE.copy()
+            program[base:base+len(words)] = words
+            write = 3+t+4*len(code)
+            for delta in (-1, 0, 1, 2):
+                # The first low pad sample still executes. The next clock is reset.
+                yield Case(f"rst_{op}_{t}_{delta}", program, [0x81+t]*1024, [(1, 0)]*18,
+                           prelude=((0, 0, True),)*(write+delta-1))
 
 
 def wait_edges(seed):
@@ -353,6 +376,7 @@ def required_boundaries():
 
 
 BOUNDARIES = required_boundaries()
+BOUNDARIES.update(f"reset.{op}.{t}" for t in range(4) for op in ("LD", "MOV", "ST"))
 
 def mixed(seed):
     rng = Random(seed ^ 0x1024)
@@ -674,13 +698,42 @@ class Observed(Model):
         self.wrapped = set()
         super().__init__(program, data)
 
+    def _pending_reset(self):
+        # Sample the logical clock that reset suppresses without executing it.
+        t = (self.now-3) & 3
+        w = self.program[self.pc[t]]
+        if w is None:
+            return
+        op, sub, arg = w >> 28, w >> 16 & 3, w >> 22 & 15
+        name = {3: "LD", 4: "ST"}.get(op, "")
+        if op == 1 and sub == 1:
+            name = "MOV"
+        if name:
+            self.hits[f"reset.{name}.{t}"] += 1
+        if not self._running and op != 10:
+            return
+        if op == 10:
+            name = ("CFG" if arg < 9 else "", "PUT", "SCHED" if arg & 3 != 3 else "",
+                    "CLR" if arg & 1 else "GET")[sub]
+        probe = copy(self)
+        probe.counts = self.counts.copy()
+        Model._filter(probe)
+        pins = probe.level | self.uo << 16
+        for p in self.ports:
+            events = requests(p, pins, pins ^ self.pins, self.now, id(p) in self._closed,
+                              name if p is self.ports[t] else "", arg, p.rxf)
+            observe(self.hits, events, resetting=True)
+
     def reset(self):
+        if getattr(self, "loading", None) is False and not self._warmup:
+            self._pending_reset()
         if any(p.tx and p.rx and p.tper and p.rper and p.full and p.scheduled
                for p in getattr(self, "ports", ())):
             self.hits["port.restart"] += 1
         self._disabled = [None]*4
         self._closed_ctl = [False]*4
         self._owed_closed = set()
+        self._closed = set()
         self._last_override = {}
         self.wrapped.clear()
         self._last_reject = [None]*16
@@ -691,6 +744,8 @@ class Observed(Model):
 
     def _config(self, t, arg, value):
         h = self.hits
+        if arg == 6:
+            self._closed.discard(id(self.ports[t]))
         if arg in (4, 6, 7):
             self._closed_ctl[t] = (arg == 6 and value & 64 and
                                    (self.pins >> (value & 31) & 1) != (value >> 5 & 1))
@@ -894,6 +949,11 @@ class Observed(Model):
             if p.abt and name in ("PUT", "SCHED"):
                 self.hits["abort_" + name.lower()] += 1
             self.command = (self.now, p, name, arg, p.rxf)
+            # Model.step skips _advance on a disabled, ungated port. The
+            # command can still request both side resets in this clock.
+            if not ((p.tx | p.rx) & 0x8000 or p.ctl & 64):
+                command = "CFG" if name in CFG else name
+                observe(self.hits, requests(p, self.pins, 0, self.now, False, command, arg, p.rxf))
         self._operands(t, w, op, rd, name)
         cmd = super()._execute(t, w)
         self.hits["issued"] += 1
@@ -924,6 +984,9 @@ class Observed(Model):
         return cmd
 
     def _advance(self, p, edges, reset):
+        # Retain PUT for one more clock, never through a wrap of now.
+        if self.command and (self.now-self.command[0]) & 65535 > 1:
+            self.command = None
         if not edges and not (p.active or p.full or p.receiving or p.scheduled or
                               p.ctl & 64 or reset or self.command and self.command[0] == self.now):
             return super()._advance(p, edges, reset)
@@ -932,6 +995,12 @@ class Observed(Model):
             _, _, name, arg, full = self.command
         h, pins = self.hits, self.pins
         opened = not p.ctl & 64 or (pins >> (p.ctl & 31) & 1) == (p.ctl >> 5 & 1)
+        command = "CFG" if name in CFG else name
+        observe(h, requests(p, pins, edges, self.now, id(p) in self._closed, command, arg, full))
+        if opened:
+            self._closed.discard(id(p))
+        else:
+            self._closed.add(id(p))
         closing = not opened and p.was_open
         clearing = name == "CLR" and arg & 8
         if closing:

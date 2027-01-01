@@ -15,12 +15,14 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 
+from coincidence import collisions, open_rx, scheduled_bits
+from events import IMPOSSIBLE, PAIRS
 from model import Model
 from port_stimulus import (cross, gate_history, gated, inactive, long_periods, port_races,
                            port_restart, routing, rx_config, sticky, top_period, turnaround, words)
 from stimulus import (BOUNDARIES, CORE, PORT, Observed, ResetSync, controls, core, deadlines,
                       directed, filters, flow, interleaved, links, masks, mixed, pin_conditions, ports,
-                      loader_edges, reset, resize_filter, serial, straight, wait_edges)
+                      loader_edges, reset, reset_writes, resize_filter, serial, straight, wait_edges)
 
 TEST = Path(__file__).resolve().parent
 ROOT = TEST.parent
@@ -196,8 +198,8 @@ class Trace:
 
 def reference(case):
     trace = Trace(case.program, case.data, case.serial, observe=True)
-    if case.reload:
-        for record in case.reload:
+    if case.prelude:
+        for record in case.prelude:
             trace.step(*record)
         for record in reset():
             trace.step(*record)
@@ -246,6 +248,11 @@ def cases(seeds, no_ports=False, include_serial=True):
     if include_serial:
         yield seeds[0], loader_edges(seeds[0])
         yield seeds[0], core(seeds[0], load=True)
+    for case in reset_writes():
+        yield seeds[0], case
+    if not no_ports:
+        for case in (scheduled_bits(), scheduled_bits(True), open_rx(), *collisions()):
+            yield seeds[0], case
 
 
 def retired_by_thread(hits):
@@ -266,12 +273,18 @@ def main(argv=None):
     hits, total, count = Counter(), 0, 0
     mixed_counts = []
     restarted = []
+    failures = []
     with scratch() as work:
         image = compile_rtl(work, snapshot(work, args.rev), args.regs)
         for seed, case in cases(args.seed or range(1, 65), args.no_ports):
             trace = reference(case)
             label = f"seed={seed} case={case.name}"
-            clocks = trace.compare(image, label, args.regs)
+            try:
+                clocks = trace.compare(image, label, args.regs)
+            except Mismatch as error:
+                print(f"FAIL {error}", flush=True)
+                failures.append(label)
+                continue
             hits.update(trace.model.hits)
             count += 1
             total += clocks
@@ -291,12 +304,16 @@ def main(argv=None):
     if not args.no_ports:
         required |= PORT
     missing = sorted(k for k in required if not hits[k])
+    if not args.no_ports:
+        print(f"pairs={sum(bool(hits[k]) for k in PAIRS)}/{len(PAIRS)} "
+              f"impossible={len(IMPOSSIBLE)}")
     print("coverage", " ".join(f"{k}={hits[k]}" for k in sorted(required)))
     print(f"issued={hits['issued']} retired={hits['retired']} per_thread={retired_by_thread(hits)} "
           f"mixed_retired={sum(mixed_counts)} mixed_min_per_thread={min(mixed_counts, default=0)} "
           f"restart_min_per_thread={min(restarted, default=0)}")
-    print(f"cases={count} clocks={total} registers={args.regs or 'not probed'} zero={missing}")
-    return int(bool(missing) or not count or not total)
+    print(f"cases={count+len(failures)} passed={count} mismatches={len(failures)} "
+          f"passed_clocks={total} registers={args.regs or 'not probed'} zero={missing}")
+    return int(bool(missing or failures) or not count or not total)
 
 
 if __name__ == "__main__":
