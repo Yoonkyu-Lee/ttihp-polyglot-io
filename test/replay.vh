@@ -1,7 +1,7 @@
 // One record per clock. Inputs at edge n, observable results at edge n+1.
 `define PMEM user_project.pmem.i_SRAM_1P_behavioral_bm_bist.memory
 `define DMEM user_project.dmem.i_SRAM_1P_behavioral_bm_bist.memory
-integer trace_fd, cycles, i, read_count, checked;
+integer trace_fd, cycles, i, read_count, checked, before_wrap, after_wrap;
 reg [47:0] record;
 reg [7:0] expected_uo, expected_oe, expected_out;
 
@@ -13,6 +13,13 @@ initial begin
     $fatal(1, "empty trace");
   trace_fd = $fopen("trace.bin", "rb");
   if (!trace_fd) $fatal(1, "trace unavailable");
+  before_wrap = -1;
+  after_wrap = -1;
+  if ($test$plusargs("serial")) begin
+    if (!$value$plusargs("before_wrap=%d", before_wrap) ||
+        !$value$plusargs("after_wrap=%d", after_wrap))
+      $fatal(1, "missing loader checkpoints");
+  end
   if (!$test$plusargs("serial")) begin
     $readmemh("program.hex", `PMEM);
     $readmemh("data.hex", `DMEM);
@@ -25,6 +32,15 @@ initial begin
     end
     #8 clk = 1;
     #1;
+    // Snapshot both arrays while loading, before firmware can overwrite a fault.
+    if (i == before_wrap) begin
+      $writememb("before.prog", `PMEM);
+      $writememb("before.mem", `DMEM);
+    end
+    if (i == after_wrap) begin
+      $writememb("after.prog", `PMEM);
+      $writememb("after.mem", `DMEM);
+    end
     if (i >= 7) begin
       checked = checked + 1;
       if (uo_out !== expected_uo || uio_oe !== expected_oe ||

@@ -41,6 +41,17 @@ tx.256 tx.4096 rx.256 rx.4096
 """.split())
 PORT.update(f"full_cfg.{i}" for i in range(9))
 PORT.update(PAIRS)
+PORT.update(f"guard.{owner}.{writer}.{bank}.{state}.{op}.{value}"
+            for owner, writer, bank, state, op, value in product(
+                range(4), range(4), ("uio", "uo"), ("idle", "active", "closed"),
+                ("out", "wait", "left", "right"), (0, 1)))
+PORT.update(f"guard.{owner}.{writer}.uio.{state}.{op}.2"
+            for owner, writer, state, op in product(range(4), range(4), ("idle", "active"), ("out", "wait")))
+PORT.update(f"priority.{low}.{high}.{bank}.{winner}.{loser}"
+            for low in range(4) for high in range(low+1, 4) for bank in ("uio", "uo")
+            for winner, loser in [(0, 1), (1, 0), ("idle", 0)] + ([(2, 0), (1, 2)] if bank == "uio" else []))
+PORT.update(f"cfg.{arg}.{writer}.{increase}.{delta}"
+            for arg, writer, increase, delta in product(range(3), range(4), range(2), (-1, 0, 1)))
 
 
 def serial(words):
@@ -264,6 +275,10 @@ def core(seed, load=False, restart=False):
         program[base:base+len(code)] = code
     inputs = [(rng.randrange(128 if n < 4 else 256) & ~4 | (4 if 925 <= n < 950 else 0),
                rng.randrange(256)) for n in range(1040)]
+    if load:
+        # An odd stride gives distinct nonzero masks modulo 65536. Exercise
+        # both levels of every data bit without aliasing the wrapped word.
+        data = [(program[0] & 65535) ^ (0x9e37 * (i+1) & 65535) for i in range(1024)]
     return Case("serial" if load else "restart" if restart else "core", program, data, inputs, load, restart)
 
 
@@ -440,6 +455,49 @@ BOUNDARIES.update(f"reset.{op}.{t}" for t in range(4) for op in ("LD", "MOV", "S
 BOUNDARIES.update(f"loader.{mode}.{edge}.{slot}"
                   for mode, edge, slot in product((0, 1), ("rise", "fall"), STROBE_SLOTS))
 BOUNDARIES.update(f"loader.{limit}.{mode}" for limit, mode in product(("setup", "hold"), (0, 1)))
+TRANSFERS = ("alias", "link", "reg", "direct", *COND, "cancel")
+BOUNDARIES.update(f"path.{kind}.{t}.{src}.{dst}"
+                  for kind in TRANSFERS for t, src, dst in product(range(4), repeat=3))
+BOUNDARIES.update(f"link.carry.{page}" for page in range(4))
+
+
+def page_paths():
+    """Walk every ordered page pair per thread and instruction, including returns."""
+    tour = (0, 0, 1, 0, 2, 0, 3, 1, 1, 2, 1, 3, 2, 2, 3, 3, 0)
+    for group in range(4):
+        program = IDLE.copy()
+        kinds = TRANSFERS[3*group:3*group+3]
+        for t in range(4):
+            base = 256*t
+            program[base:base+5] = [mov(7, base), mov(3, 0), mov(0, 0), mov(1, 1), cfg(3, 57)]
+            # Rotate the tour by thread, so no two blocks share an address.
+            # Permute the offsets to distinguish every jump from fallthrough.
+            path = [256*((tour[j % 16]+t) % 4)+5+5*(17*j % 49) for j in range(49)]
+            for j, pc in enumerate(path):
+                program[pc:pc+3] = [mov(4, pc), log_word(7, 4, j), log_word(7, 3, 128+j)]
+                if j == 48:
+                    program[pc+3] = 0x80040000 | (base+255)
+                    break
+                target, kind = path[j+1], kinds[j//16]
+                ra = 3 if kind == "alias" else 2
+                program[pc+3] = mov(ra, 0xfc00 | target)
+                if kind in ("alias", "link", "reg"):
+                    insn = 0x86000000 | ra << 22 | (kind != "reg") << 17 | (target ^ 1023)
+                elif kind == "direct":
+                    insn = 0x86060000 | target
+                elif kind == "cancel":
+                    insn = wait(3, 16) | 1024 | target
+                elif kind == "BPIN":
+                    insn = 0x7c330000 | target
+                else:
+                    cond = COND.index(kind)
+                    a, b = int(cond >= 3), int(cond in (1, 2, 4))
+                    insn = 0x70040000 | cond << 25 | a << 22 | b << 10 | target
+                program[pc+4] = insn
+            program[base+255] = 0x86060000 | (base+250)
+            program[base+250] = log_word(7, 3, 255)
+        yield Case(("pages", "branches", "relations", "pin_paths")[group],
+                   program, [0xffff]*1024, [(0, 0)]*1024)
 
 def mixed(seed):
     rng = Random(seed ^ 0x1024)
@@ -757,6 +815,10 @@ class Observed(Model):
     def __init__(self, program, data):
         self.hits = Counter()
         self.command = None
+        self._driven = {}
+        self.record = -1
+        self.changes = []
+        self.high_drives = {}
         self.store = None
         self.wrapped = set()
         super().__init__(program, data)
@@ -807,6 +869,22 @@ class Observed(Model):
 
     def _config(self, t, arg, value):
         h = self.hits
+        if arg < 3:
+            for p in self._running:
+                if p is self.ports[t] or self.owners[p.output] is not p:
+                    continue
+                pin = p.output if arg == 2 else p.rx >> 6 & 31
+                k = pin & 7
+                if pin >> 3 != min(arg, 1) or not value & (256 << k):
+                    continue
+                if arg == 2:
+                    old, new = self.od >> k & 1, value >> k & 1
+                elif p.rx & 0x8000:
+                    old, new = self.filters[pin], value & 3
+                else:
+                    continue
+                if old != new:
+                    self.changes.append((self.record, t, arg, pin, id(p), int(new > old)))
         if arg == 6:
             self._closed.discard(id(self.ports[t]))
         if arg in (4, 6, 7):
@@ -944,14 +1022,74 @@ class Observed(Model):
                         h["time.action"] += 1
 
 
+    def step(self, ui=0, uio=0, rst_n=True):
+        self.record += 1
+        self._driven.clear()
+        return super().step(ui, uio, rst_n)
+
+    def count_config_edges(self, records):
+        # Join real CFG writes with another port's move on the recorded pins.
+        # For filter writes the selected pad must also rise in that clock.
+        for n, t, arg, pin, port, increase in self.changes:
+            for delta in (-1, 0, 1):
+                index = n+delta
+                output = self.high_drives.get((index, port))
+                if output is None:
+                    continue
+                if arg < 2:
+                    offset = 6*(index-1)+1+arg
+                    bit = 1 << (pin & 7)
+                    if not records[offset] & bit or records[offset-6] & bit:
+                        continue
+                byte = 6*index + (3 if output >= 16 else 4)
+                change = records[byte] ^ records[byte-6]
+                if output < 16:
+                    change |= records[byte+1] ^ records[byte-5]
+                if change & (1 << (output & 7)):
+                    self.hits[f"cfg.{arg}.{t}.{increase}.{delta}"] += 1
+
+    def _conflict(self, i, v, owner):
+        p = self.owners[i]
+        if p is None or v > 2 or (i >= 16 and v == 2):
+            return
+        low = next(t for t, q in enumerate(self.ports) if q is p)
+        bank = "uio" if i < 16 else "uo"
+        k = i & 7
+        if i < 16:
+            current = (self.uio_out >> k & 1) if self.uio_oe >> k & 1 else 2
+            if v == 1 and self.od >> k & 1:
+                v = 2
+        else:
+            current = self.uo >> k & 1
+        if owner is not None:
+            high = next(t for t, q in enumerate(self.ports) if q is owner)
+            winner = self._driven.get(i, "idle")
+            if v != (current if winner == "idle" else winner):
+                self.hits[f"priority.{low}.{high}.{bank}.{winner}.{v}"] += 1
+        elif v != current:
+            t, w = self._issue
+            op = "out" if w >> 28 == 6 else {6: "left", 7: "right"}.get(w >> 25 & 7, "wait")
+            if p.ctl & 64 and (self.pins >> (p.ctl & 31) & 1) != (p.ctl >> 5 & 1):
+                state = "closed"
+            else:
+                state = "active" if p.active else "queued" if p.busy else "idle"
+            self.hits[f"guard.{low}.{t}.{bank}.{state}.{op}.{v}"] += 1
+
     def _drive(self, i, v, owner=None):
         if 8 <= i < 24 and self.owners[i] is not owner:
             self.hits["thread_blocked" if owner is None else "owner_conflict"] += 1
-        elif 8 <= i < 16 and v == 1 and self.od >> (i-8) & 1:
-            self.hits["open_drain"] += 1
+            self._conflict(i, v, owner)
+        elif 8 <= i < 24:
+            if owner is not None:
+                if v == 1:
+                    self.high_drives[self.record, id(owner)] = i
+                self._driven[i] = v
+            if i < 16 and v == 1 and self.od >> (i-8) & 1:
+                self.hits["open_drain"] += 1
         super()._drive(i, v, owner)
 
     def _execute(self, t, w):
+        self._issue = t, w
         p, pc, r = self.ports[t], self.pc[t], self.regs[t]
         op, rd, sub = w >> 28, w >> 25 & 7, w >> 16 & 3
         arg, addr = w >> 22 & 15, (r[w >> 22 & 7] + w) & 1023
@@ -1019,6 +1157,18 @@ class Observed(Model):
                 observe(self.hits, requests(p, self.pins, 0, self.now, False, command, arg, p.rxf))
         self._operands(t, w, op, rd, name)
         cmd = super()._execute(t, w)
+        if op == 8 or name == "cancel" or (op == 7 and rd < 7 and self.pc[t] != (pc+1) & 1023):
+            kind = name
+            if op == 8:
+                if w & 0x40000:
+                    kind = "direct"
+                elif not w & 0x20000:
+                    kind = "reg"
+                else:
+                    kind = "alias" if (w >> 22 & 7) == rd else "link"
+                if pc & 255 == 255 and w & 0x20000 and r[rd] == (pc+1) & 1023:
+                    self.hits[f"link.carry.{pc >> 8}"] += 1
+            self.hits[f"path.{kind}.{t}.{pc >> 8}.{self.pc[t] >> 8}"] += 1
         self.hits["issued"] += 1
         if name == "reserved":
             self.hits[f"reserved.{op}"] += 1

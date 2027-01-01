@@ -334,6 +334,47 @@ def coincidence_faults():
     ]
 
 
+def address_faults():
+    sticky = ("reg wrapped; always @(posedge clk) if (rst) wrapped <= 1'b0; "
+              "else if (strobe & (&count)) wrapped <= 1'b1;\n  ")
+    return [
+        Fault("pc.register_page", "pages", "core.v", "? a3[9:0] : ir3[9:0]",
+              "? {pc3[9:8], a3[7:0]} : ir3[9:0]"),
+        Fault("pc.thread_page", "pages", "core.v", "? a3[9:0] : ir3[9:0]",
+              "? {t3, a3[7:0]} : ir3[9:0]"),
+        Fault("pc.branch_page", "branches", "core.v", "? a3[9:0] : ir3[9:0]",
+              "? a3[9:0] : op3 == BRANCH ? {pc3[9:8], ir3[7:0]} : ir3[9:0]"),
+        Fault("pc.link_destination", "pages", "core.v", "{6'd0, next3}",
+              "{6'd0, ir3[18] ? next3[9:8] : a3[9:8], next3[7:0]}"),
+        Fault("pc.link_byte", "pages", "core.v", "{6'd0, next3}", "{8'd0, next3[7:0]}"),
+        Fault("loader.wrap_data", "serial", "loader.v", "assign data_we = last & count[15];",
+              sticky + "assign data_we = last & (count[15] | wrapped);"),
+        Fault("loader.data_zero", "serial", "loader.v", "assign data_we = last & count[15];",
+              "assign data_we = last & count[15] & (|addr);"),
+    ]
+
+
+def ownership_faults():
+    return [
+        *[Fault("ownership.thread"+str(t), "guard", "pins.v", "own = port_on[p] ?",
+                f"own = port_on[p] & (p != {t} | port_drive[p] | ~(|drive)) ?") for t in range(4)],
+        Fault("ownership.mask", "guard", "pins.v", "own = port_on[p] ?",
+              "own = port_on[p] & (port_drive[p] | (drive & (drive-1'b1)) == 0) ?"),
+        Fault("ownership.release", "guard", "pins.v", "f | own[7:0] : f & ~own[7:0]",
+              "f | own[7:0] : f & ~own[7:0] | (free & 8'h0f)"),
+    ]
+
+
+def config_faults():
+    return [
+        Fault("od.early", "config", "pins.v", "d[7:0] & v[7:0] & od",
+              "d[7:0] & v[7:0] & (od_set ? ((od & ~od_mask) | (od_value & od_mask)) : od)"),
+        *[Fault(f"filter.early_{bank}", "config", "inputs.v", "count >= len ?",
+                f"count >= (set[{bank}] & (i / 8 == {bank}) & set_mask[i % 8] ? set_len : len) ?")
+          for bank in (0, 1)],
+    ]
+
+
 def validate(faults, no_ports):
     names = {fault.name for fault in faults}
     rules = CORE_RULES if no_ports else CORE_RULES | PORT_RULES
@@ -384,10 +425,10 @@ def main(argv=None):
             parser.error("--auto requires a positive worker count and the full RTL")
         from auto_mutations import campaign
         return campaign(args.rev, args.seed, args.regs, args.jobs)
-    faults = core_faults() + boundary_faults()
+    faults = core_faults() + boundary_faults() + address_faults()
     faults += [f for f in coincidence_faults() if not args.no_ports or f.file == "core.v"]
     if not args.no_ports:
-        faults += port_faults()
+        faults += port_faults() + ownership_faults() + config_faults()
     try:
         validate(faults, args.no_ports)
     except ValueError as error:

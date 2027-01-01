@@ -56,13 +56,20 @@ class ResetTest(unittest.TestCase):
     def test_serial_word_2048_replaces_program_zero(self):
         m = Model()
         through(m, 3, 128)
-        for word in [0x12345678, 0x87654321] + [0]*2045 + [0xcafeabcd, 0xabcdef01]:
+        program = [0x12345678, 0x87654321] + [0x80040000+i for i in range(2, 1024)]
+        data = [0x4000+i for i in range(1024)]
+        for word in program + [0xcafe0000 | v for v in data] + [0xabcdef01]:
             for k in reversed(range(32)):
                 b = word >> k & 1
                 for ui in (b, b | 2, b | 2, b):
                     m.step(ui)
-        self.assertEqual((m.program[:2], m.data[1023], m.load_address),
-                         ([0xabcdef01, 0x87654321], 0xabcd, 1))
+            if word == 0xcafe43ff:
+                self.assertEqual(m.load_address, 0)
+                self.assertEqual(m.program, program)
+                self.assertEqual(m.data, data)
+        self.assertEqual(m.load_address, 1)
+        self.assertEqual(m.program, [0xabcdef01, *program[1:]])
+        self.assertEqual(m.data, data)
 
     def test_reset_outputs_config_and_registers_preserves_only_memory(self):
         m = chip(0x1005007a, wait(3), wait(3, pin=16), cfg(2, 0xffff), cfg(4, 0x8000))

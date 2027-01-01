@@ -293,3 +293,84 @@ def words(seed):
     pads = [(int(n >= 28 and n < 156 and n % 4 == 0) |
              (2 if n in (28, 32, 88, 96, 132) else 0), 0) for n in range(200)]
     return parallel("words", streams, pads)
+
+
+def guards():
+    """Rotate the writer across all four owners. Drive the opposite level."""
+    for distance in range(4):
+        streams, pads = [], [(0, 0)]*980
+        for t in range(4):
+            code = [mov(7, 256*t)]
+            for j in range(12):
+                bank, state, level = j//6, ("idle", "active", "closed")[j//2 % 3], j % 2
+                start = 3+4*len(code)
+                own = 8+8*bank+4*level+t
+                pin = 8+8*bank+4*level+(t+distance) % 4
+                bit = 1 << (pin & 7)
+                other = 1 << ((pin & 7) ^ 4)
+                opposite = 0 if level else 0xffff
+                ctl = own << 7 | (65 if state == "closed" else 0)
+                send = put(3, 2 if level else 5) if state == "active" else NOP
+                code += [cfg(4, 0), wait(3+level, own), cfg(6, ctl), cfg(4, 0xa800),
+                         send, mov(1, opposite), NOP,
+                         out(1, bank, bit), out(1, bank, bit | other), wait(4-level, pin),
+                         wait(6, pin) | 1 << 22, log_word(7, 1, 2*j),
+                         mov(1, opposite), wait(7, pin) | 1 << 22, log_word(7, 1, 2*j+1),
+                         out(1, 2, bit) if not bank else NOP, wait(5, pin) if not bank else NOP,
+                         NOP, cfg(4, 0), cfg(6, 0)]
+                if state == "active":
+                    # The second bit spans every thread attempt. No concurrent
+                    # shift can conceal a thread write. The last bit must follow.
+                    for d in (21, 24, 69):
+                        pads[start+d-1] = (1, 0)
+                elif state == "closed":
+                    for d in range(21, 77):
+                        pads[start+d-1] = (2, 0)
+            streams.append(code)
+        yield parallel("guard" if distance == 1 else f"guard_{distance}", streams, pads)
+
+
+def priorities():
+    """Opposite simultaneous drives, an idle owner, then a handover."""
+    streams = [[] for _ in range(4)]
+    for bank in range(2):
+        for low in range(4):
+            for high in range(low+1, 4):
+                pin = 8+8*bank+low+high
+                n = 3+4*len(streams[0])
+                values = [(0, 1), (1, 0)] + ([(2, 0), (1, 2)] if not bank else [])
+                for t, code in enumerate(streams):
+                    code += [cfg(6, pin << 7), cfg(4, 0x8000 if t in (low, high) else 0)]
+                    for i, (a, b) in enumerate(values):
+                        code.append(sched(n+12+4*i, a if t == low else b))
+                    code += [NOP, sched(0, 0) if t == high else NOP,
+                             cfg(4, 0) if t == low else NOP, sched(0, 0), cfg(4, 0)]
+    return parallel("priorities", streams, [(0, 0)]*540)
+
+
+def config_timing():
+    """Thread t changes the input filter or OD of port (t+1) mod 4."""
+    streams, pads = [], [(0, 0)]*1024
+    for p in range(4):
+        code = [mov(7, p*256)]
+        for j in range(18):
+            arg, increase, delta = j//6, (j//3) % 2, j % 3-1
+            writer = (p-1) % 4
+            clock = writer+8*(arg == 1)
+            pin = 12+writer if arg == 2 else 16+p
+            mask = 1 << (p+4*(arg == 2))
+            old, new = (0, mask if arg == 2 else 2)
+            if not increase:
+                old, new = new, old
+            # Slot 8 is the CFG. Each program also configures a different
+            # port from the one whose data and STAMP it records.
+            due = 3+4*(len(code)+8)+writer+delta
+            code += [cfg(4, 0), wait(3, pin), cfg(arg, mask << 8 | old),
+                     cfg(6, pin << 7), cfg(4, 0x8000), cfg(5, 0xa800 | clock << 6 | clock),
+                     sched(due, 1), NOP, cfg(arg, mask << 8 | new), NOP,
+                     STAMP, log_word(7, 0, j), FLAGS, log_word(7, 0, 64+j)]
+            for n in range(due-1, due+10):
+                ui, uio = pads[n]
+                pads[n] = (ui, uio | 1 << writer) if arg == 1 else (ui | 1 << writer, uio)
+        streams.append(code)
+    return parallel("config", streams, pads)

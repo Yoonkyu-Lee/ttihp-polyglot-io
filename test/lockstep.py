@@ -18,11 +18,12 @@ from tempfile import TemporaryDirectory
 from coincidence import collisions, open_rx, scheduled_bits
 from events import IMPOSSIBLE, PAIRS
 from model import Model
-from port_stimulus import (cross, gate_history, gated, inactive, long_periods, port_races,
-                           port_restart, routing, rx_config, sticky, top_period, turnaround, words)
+from port_stimulus import (config_timing, cross, gate_history, gated, guards, inactive, long_periods,
+                           port_races, port_restart, priorities, routing, rx_config, sticky,
+                           top_period, turnaround, words)
 from stimulus import (BOUNDARIES, CORE, PORT, Observed, ResetSync, controls, core, deadlines,
                       directed, filters, flow, interleaved, links, masks, mixed, pin_conditions, ports,
-                      count_loader_edges, loader_boundaries, loader_edges, reset, reset_writes,
+                      count_loader_edges, loader_boundaries, loader_edges, page_paths, reset, reset_writes,
                       resize_filter, serial, straight, wait_edges)
 
 TEST = Path(__file__).resolve().parent
@@ -148,10 +149,26 @@ class Trace:
         self.model = cls([], []) if load else cls(program, data)
         self.sync = ResetSync(self.model)
         if load:
-            # Make wrap observable: only word 2048 supplies the first instruction.
-            for values in serial(chain([program[0] ^ 1], program[1:], data, [program[0]])):
+            # Change all 32 bits on wrap. Poison the unused upper half of
+            # every data word so taking the wrong half is also observable.
+            self.initial = [program[0] ^ 0xffffffff, *program[1:]]
+            words = (v | (v ^ 0xffff) << 16 for v in data)
+            self.before_wrap = self.after_wrap = None
+            for values in serial(chain(self.initial, words, [program[0]])):
+                prior = self.model.load_address
                 self.step(*values)
-            if observe and self.model.load_address == 1 and self.model.program[0] == program[0]:
+                if self.model.load_address == prior:
+                    continue
+                if prior == 2047:
+                    self.before_wrap = len(self.records)//6
+                    if self.model.program != self.initial or self.model.data != data:
+                        raise RuntimeError("reference image differs before loader wrap")
+                elif self.before_wrap:
+                    self.after_wrap = len(self.records)//6
+            if (not self.after_wrap or self.model.load_address != 1 or
+                    self.model.program != program or self.model.data != data):
+                raise RuntimeError("word 2048 must replace only program[0]")
+            if observe:
                 self.model.hits["loader_wrap"] += 1
         for values in reset():
             self.step(*values)
@@ -168,7 +185,7 @@ class Trace:
         with scratch() as work:
             args = ["vvp", "-n", str(image), f"+cycles={cycles}"]
             if self.load:
-                args.append("+serial")
+                args.extend(("+serial", f"+before_wrap={self.before_wrap}", f"+after_wrap={self.after_wrap}"))
             else:
                 if check_program:
                     args.append("+reload")
@@ -191,6 +208,10 @@ class Trace:
             checked = cycles + 1 - 7
             if f"COMPLETE {cycles} {checked}" not in log.splitlines() or "ERROR:" in log:
                 raise RuntimeError(f"{context} incomplete RTL run: {log[-500:]}")
+            if self.load:
+                for stage, expected in (("before", self.initial), ("after", self.program)):
+                    check_words(work / (stage+".prog"), expected, 32, context)
+                    check_words(work / (stage+".mem"), self.data, 16, context)
             check_words(work / "result.mem", self.model.data, 16, context)
             if check_program:
                 check_words(work / "result.prog", self.model.program, 32, context)
@@ -224,6 +245,7 @@ def reference(case):
         trace.step(ui, uio)
     if case.serial and trace.model.program != case.program:
         raise RuntimeError("reference loader did not reproduce the program")
+    trace.model.count_config_edges(trace.records)
     if case.restart:
         for t, prior in enumerate(before):
             trace.model.hits[f"restarted.{t}"] = trace.model.hits[f"retired.{t}"] - prior
@@ -242,7 +264,11 @@ def cases(seeds, no_ports=False, include_serial=True):
             if i % 8 == 0:
                 yield seed, long_periods(seed)
     yield seeds[0], core(seeds[0], restart=True)
+    for case in page_paths():
+        yield seeds[0], case
     if not no_ports:
+        for case in (*guards(), priorities(), config_timing()):
+            yield seeds[0], case
         for generate in (cross, routing, inactive, sticky, gate_history, turnaround, top_period):
             yield seeds[0], generate(seeds[0])
     for generate in (flow, straight, links, deadlines, controls, pin_conditions, masks, wait_edges,

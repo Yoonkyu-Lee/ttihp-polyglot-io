@@ -10,13 +10,130 @@ import firmware
 import mutations
 from lockstep import (Mismatch, ReplayTimeout, Trace, cases, check_words, compile_rtl, project,
                       reference, replay_timeout, retired_by_thread, scratch)
-from port_stimulus import gated, long_periods, port_races, port_restart, rx_config, words
+from port_stimulus import (config_timing, gated, guards, long_periods, port_races,
+                           port_restart, priorities, rx_config, words)
 from stimulus import (BOUNDARIES, COND, CORE, IDLE, PORT, controls, core, directed, filters,
-                      interleaved, loader_boundaries, mixed, pin_conditions, resize_filter,
+                      interleaved, loader_boundaries, mixed, page_paths, pin_conditions, resize_filter,
                       straight, wait)
 
 
+def pad(trace, n, pin):
+    at = 6*(9+n)  # Eight reset samples and the first high sample precede clock zero.
+    uo, oe, out = trace.records[at+3:at+6]
+    bit = 1 << (pin & 7)
+    if pin < 16 and not oe & bit:
+        return 2
+    return int(bool((uo if pin >= 16 else out) & bit))
+
+
 class StimulusTest(unittest.TestCase):
+    def test_all_page_pairs_and_full_link_are_observable_in_memory(self):
+        hits = Counter()
+        for case in page_paths():
+            m = reference(case).model
+            hits.update(m.hits)
+            for t in range(4):
+                b = t*256
+                visits = m.data[b:b+49]
+                self.assertEqual(visits[0], b+5)
+                for start in (0, 16, 32):
+                    pages = [pc >> 8 for pc in visits[start:start+17]]
+                    self.assertEqual(set(zip(pages, pages[1:])),
+                                     {(a, b) for a in range(4) for b in range(4)})
+                if case.name == "pages":
+                    # Each jump follows a three-instruction log and a MOV.
+                    # The third tour has no link and must keep the last one.
+                    links = m.data[b+129:b+177]
+                    self.assertEqual(links[:32], [pc+5 for pc in visits[:32]])
+                    self.assertEqual(links[32:], [visits[31]+5]*16)
+                self.assertEqual(m.data[b+255], (b+256) % 1024)
+        self.assertEqual(len([k for k in hits if k.startswith("path.")]), 12*4*4*4)
+        self.assertFalse([k for k in BOUNDARIES if k.startswith("path.") and not hits[k]])
+
+    def test_owned_pin_rejects_conflicting_levels_but_wait_still_shifts(self):
+        hits = Counter()
+        for case in guards():
+            trace = reference(case)
+            hits.update(trace.model.hits)
+            for t in range(4):
+                for j in range(12):
+                    pin = 8+8*(j//6)+4*(j % 2)+t
+                    level = 2 if j in (4, 5) else j % 2
+                    start = 7+80*j
+                    self.assertEqual([pad(trace, start+d, pin) for d in range(28, 68)], [level]*40)
+                    if j in (2, 3, 8, 9):
+                        self.assertEqual(pad(trace, start+69, pin), 1-level)
+                    if j in (4, 5):
+                        self.assertEqual(pad(trace, start+20, pin), j % 2)
+                    address = 256*t+2*j
+                    self.assertEqual(trace.model.data[address:address+2],
+                                     [0xfffe, 0x7fff] if j % 2 == 0 else [0, 0])
+        self.assertFalse([k for k in PORT if k.startswith("guard.") and not hits[k]])
+
+    def test_priority_requires_both_ports_on_the_same_pin(self):
+        case = priorities()
+        keys = {k for k in PORT if k.startswith("priority.")}
+        self.assertEqual(len(keys), 48)
+        self.assertFalse(keys-reference(case).model.hits.keys())
+        # Remove port 0. No pair involving 0 can still count.
+        case.program[:256] = IDLE[:256]
+        hits = reference(case).model.hits
+        self.assertEqual(keys-hits.keys(), {k for k in keys if k.startswith("priority.0.")})
+
+    def test_cfg_uses_old_setting_until_the_end_of_the_write_clock(self):
+        case = config_timing()
+        trace = reference(case)
+        m = trace.model
+        for p in range(4):
+            writer = (p-1) % 4
+            for j in range(18):
+                n = 39+56*j+writer
+                delta = j % 3-1
+                pin = 16+p if j < 12 else 12+writer
+                self.assertEqual(pad(trace, n+delta-1, pin), 0)
+                if j < 12:
+                    # f=2 -> 0 accepts at n+1 for all three arrivals.
+                    # f=0 -> 2 delays only the edge arriving after n.
+                    delay = (1, 1, 1, -1, 0, 3)[j % 6]
+                    self.assertEqual(m.data[256*p+j], n+delay)
+                    self.assertEqual(pad(trace, n+delta, pin), 1)
+                else:
+                    self.assertEqual(pad(trace, n+delta, pin), (2, 2, 1, 1, 1, 2)[j % 6])
+                self.assertEqual(m.data[256*p+64+j], 12)
+        keys = {k for k in PORT if k.startswith("cfg.")}
+        self.assertEqual(len(keys), 72)
+        self.assertFalse(keys-m.hits.keys())
+        case.inputs = [(0, 0)]*len(case.inputs)
+        self.assertEqual(keys-reference(case).model.hits.keys(),
+                         {k for k in keys if not k.startswith("cfg.2.")})
+
+    def test_serial_wrap_is_checked_before_the_first_store(self):
+        case = core(1, load=True)
+        trace = reference(case)
+        self.assertEqual(trace.after_wrap-trace.before_wrap, 32*4)
+        self.assertEqual(trace.initial[0] ^ case.program[0], 0xffffffff)
+        self.assertEqual(trace.initial[1:], case.program[1:])
+        self.assertNotIn(case.program[0] & 65535, case.data)
+        self.assertNotEqual(trace.model.data[0], case.data[0])
+        cycles = len(trace.records)//6
+        with (patch("lockstep.invoke", return_value=f"COMPLETE {cycles} {cycles-6}"),
+              patch("lockstep.check_words") as check):
+            trace.compare("fixture", "serial")
+        checks = {call.args[0].name: call.args[1] for call in check.call_args_list}
+        self.assertEqual(checks["before.prog"], trace.initial)
+        self.assertEqual(checks["after.prog"], case.program)
+        for name in ("before.mem", "after.mem"):
+            self.assertEqual(checks[name], case.data)
+        self.assertEqual(checks["result.mem"], trace.model.data)
+
+    def test_every_serial_data_bit_has_both_levels_before_execution(self):
+        for seed in (1, 2, 42, 65537):
+            c = core(seed, load=True)
+            self.assertEqual(len(set(c.data)), 1024)
+            self.assertNotIn(c.program[0] & 65535, c.data)
+            for bit in range(16):
+                self.assertEqual({v >> bit & 1 for v in c.data}, {0, 1}, (seed, bit))
+
     def test_loader_edges_straddle_release_and_obey_pad_holds(self):
         seen = set()
         for c in loader_boundaries():
