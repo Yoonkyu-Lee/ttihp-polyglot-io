@@ -24,7 +24,7 @@ The instruction set document gives the exact clock of every effect. The RTL, the
 | `firmware.py --grade usb` | low-speed USB mouse against a host model written from USB 2.0 | 240 of 240; on the RTL 6 of 6 |
 | `make -C test` | cocotb test that loads a program through the pins, also run on the gate-level netlist | passes |
 
-Measured on 2027-01-02 with RTL `fc3d90d`. The gate-level run is from the previous RTL, `4e531b2`; the run for `fc3d90d` is not finished.
+Measured on 2027-01-02 with RTL `fc3d90d`; the gate-level run is a local one, with the layout settings of `dd724c5`.
 
 **Why 40 phases.** 60 MHz divided by 3 MHz is exactly 20 clocks, so an SPI clock in a simulation keeps one fixed position relative to the four threads. Our firmware passed at that one position and failed at others. Every scene now runs at many offsets.
 
@@ -50,6 +50,7 @@ The hidden rounds were the most useful. Another session invented defects and rep
 - **A load strobe in the first clock of reset still wrote to memory.**
 - **Two checkers were wrong, not the chip.** One accepted SPI bits in reverse order, because its first bytes, 0xA5 and 0x5A, read the same backwards. One rejected valid chips, because it treated one product's timing as the rule.
 - **The layout tool repaired a chip it thought had no wires.** The PDK leaves the wire resistance and capacitance for that step empty, so slow SRAM inputs went unnoticed until the final analysis. `LAYERS_RC` in `src/config.json` supplies them.
+- **A layout that passed was at its limit.** A small RTL change then no longer routed. The cells placed above the SRAMs needed 918 of 869 tracks to reach the rest of the chip, and the earlier layout had used 856. Initial placement now avoids that strip, and both versions of the RTL need about 480.
 - **Our layout gate trusted the settings it was judging.** Loosening the clock in both the configuration and the constraints would have passed. `gate.py` now carries the target itself.
 
 ## Layout
