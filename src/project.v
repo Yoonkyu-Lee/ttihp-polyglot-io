@@ -16,7 +16,9 @@ module tt_um_yoonkyu_lee_polyglot_io (
     output wire [7:0] uio_oe,   // IOs: Enable path (active high: 0=input, 1=output)
     input  wire       ena,      // always 1 when the design is powered, so you can ignore it
     input  wire       clk,      // clock
+    /* verilator lint_off SYNCASYNCNET */  // rst_sync samples it; uio_oe alone resets without a clock
     input  wire       rst_n     // reset_n - low to reset
+    /* verilator lint_on SYNCASYNCNET */
 );
   wire _unused = &{ena, 1'b0};
 
@@ -48,7 +50,7 @@ module tt_um_yoonkyu_lee_polyglot_io (
   wire [3:0]  port_on, port_drive, port_level, port_free;
   wire [19:0] port_out;
   pins pins (
-      .clk(clk), .rst(rst),
+      .clk(clk), .rst(rst), .rst_n(rst_n),
       .od_set(cfg[2]), .od_mask(value[15:8]), .od_value(value[7:0]),
       .drive(drive), .level(level), .free(free),
       .port_on(port_on), .port_out(port_out),

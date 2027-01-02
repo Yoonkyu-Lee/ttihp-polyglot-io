@@ -24,7 +24,7 @@ module loader (
   reg        ui1_prev;
 
   wire strobe = load & ui1 & ~ui1_prev;
-  wire last   = strobe & (count[4:0] == 5'd31);
+  wire last   = strobe & (count[4:0] == 5'd31) & ~rst;
 
   assign word    = {shift, ui0};
   assign addr    = count[14:5];

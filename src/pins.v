@@ -10,6 +10,7 @@
 module pins (
     input  wire        clk,
     input  wire        rst,
+    input  wire        rst_n,     // the pad itself
     input  wire        od_set,    // CFG OD
     input  wire [7:0]  od_mask,
     input  wire [7:0]  od_value,
@@ -49,14 +50,20 @@ module pins (
     if (rst) begin
       od      <= 8'h00;
       uio_out <= 8'h00;
-      uio_oe  <= 8'h00;
       uo_out  <= 8'hff;
     end else begin
       if (od_set) od <= (od & ~od_mask) | (od_value & od_mask);
-      uio_out <= (uio_out & ~d[7:0]) | (v[7:0] & d[7:0]);
-      uio_oe  <= (uio_oe | d[7:0]) & ~f & ~(d[7:0] & v[7:0] & od);
+      // Level 0 also when an open-drain pin is released: only the direction switches.
+      uio_out <= (uio_out & ~d[7:0]) | (v[7:0] & d[7:0] & ~od);
       uo_out  <= (uo_out & ~d[15:8]) | (v[15:8] & d[15:8]);
     end
+
+  // The only asynchronous reset: rst_n releases the pins without a clock. rst still
+  // holds D at 0 when rst_n rises, so the recovery time should not matter (reasoned).
+  always @(posedge clk or negedge rst_n)
+    if (!rst_n) uio_oe <= 8'h00;
+    else if (rst) uio_oe <= 8'h00;
+    else uio_oe <= (uio_oe | d[7:0]) & ~f & ~(d[7:0] & v[7:0] & od);
 endmodule
 
 `default_nettype wire
