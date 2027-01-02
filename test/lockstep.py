@@ -7,6 +7,7 @@ python test/firmware.py --rtl --grade required [--quick]
 import argparse
 from collections import Counter
 from contextlib import contextmanager
+from dataclasses import replace
 from itertools import chain
 import os
 from pathlib import Path
@@ -150,7 +151,7 @@ def check_words(path, expected, width, context):
 
 
 class Trace:
-    def __init__(self, program, data, load=False, observe=False):
+    def __init__(self, program, data, load=False, observe=False, ui7="low"):
         self.program, self.data, self.load = program, data, load
         self.check_program = load
         self.records = bytearray()
@@ -165,17 +166,29 @@ class Trace:
             self.initial = [program[0] ^ 0xffffffff, *program[1:]]
             words = (v | (v ^ 0xffff) << 16 for v in data)
             self.before_wrap = self.after_wrap = None
-            for values in serial(chain(self.initial, words, [program[0]])):
+            stream = serial(chain(self.initial, words, [program[0]]), ui7)
+            levels = set()
+            for n, values in enumerate(stream):
+                high = values[0] >> 7
+                if n >= 12:
+                    levels.add(high)
+                    if observe and n > 12 and high != previous:
+                        self.model.hits[f"loader.ui7.edge.{high}.{n % 4}"] += 1
+                previous = high
                 prior = self.model.load_address
                 self.step(*values)
                 if self.model.load_address == prior:
                     continue
+                if observe and prior in (0, 1023, 1024, 2047):
+                    self.model.hits[f"loader.ui7.{ui7}.{2048 if self.before_wrap else prior}"] += 1
                 if prior == 2047:
                     self.before_wrap = len(self.records)//6
                     if self.model.program != self.initial or self.model.data != data:
                         raise RuntimeError("reference image differs before loader wrap")
                 elif self.before_wrap:
                     self.after_wrap = len(self.records)//6
+            if levels != {"low": {0}, "high": {1}, "toggle": {0, 1}}[ui7]:
+                raise RuntimeError(f"missing UI7 stimulus for {ui7}")
             if (not self.after_wrap or self.model.load_address != 1 or
                     self.model.program != program or self.model.data != data):
                 raise RuntimeError("word 2048 must replace only program[0]")
@@ -248,7 +261,7 @@ class Trace:
 
 
 def reference(case):
-    trace = Trace(case.program, case.data, case.serial, observe=True)
+    trace = Trace(case.program, case.data, case.serial, observe=True, ui7=case.ui7)
     trace.stopped = case.name == "reset_stopped"
     if case.prelude:
         # Booting in run mode must not write SRAM even on a complete strobe train.
@@ -311,7 +324,10 @@ def cases(seeds, no_ports=False, include_serial=True):
         for case in loader_boundaries():
             yield seeds[0], case
         yield seeds[0], loader_edges(seeds[0])
-        yield seeds[0], core(seeds[0], load=True)
+        image = core(seeds[0], load=True)
+        yield seeds[0], image
+        for mode in ("high", "toggle"):
+            yield seeds[0], replace(image, name="serial_"+mode, ui7=mode)
     for case in reset_writes():
         yield seeds[0], case
     for case in (*reset_pins(), *open_drain_cases(no_ports)):

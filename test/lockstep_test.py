@@ -226,11 +226,31 @@ class StimulusTest(unittest.TestCase):
 
     def test_all_events_observed_and_not_just_encoded(self):
         counts = Counter()
+        loads = {}
         for _, case in cases([1]):
             trace = reference(case)
             counts.update(trace.model.hits)
+            if case.serial:
+                loads[case.ui7] = trace
         self.assertEqual({k for k in CORE | PORT | BOUNDARIES if not counts[k]}, set())
-        self.assertEqual(counts["loader_wrap"], 1)
+        self.assertEqual(counts["loader_wrap"], 3)
+        self.assertEqual(set(loads), {"low", "high", "toggle"})
+        base = loads["low"]
+        for mode, trace in loads.items():
+            end = 12+2049*32*4+5
+            ui = trace.records[1:6*end:6]
+            self.assertEqual(ui[:12], bytes([128])*12)
+            levels = [v >> 7 for v in ui[12:]]
+            if mode == "toggle":
+                self.assertEqual({(v, i % 4) for i, v in enumerate(levels) if i and v != levels[i-1]},
+                                 {(v, i) for v in (0, 1) for i in range(4)})
+            else:
+                self.assertEqual(set(levels), {int(mode == "high")})
+            self.assertEqual(bytes(v & 127 for v in ui), bytes(v & 127 for v in base.records[1:6*end:6]))
+            self.assertEqual(trace.records[6*end:], base.records[6*end:])
+            self.assertEqual(trace.model.program, base.model.program)
+            self.assertEqual(trace.model.data, base.model.data)
+            self.assertEqual(trace.model.regs, base.model.regs)
         self.assertEqual(counts["closed_reset"], 1)
         self.assertEqual(counts["close_put_full"], 1)
         self.assertEqual(counts["schedule_wrap"], 1)

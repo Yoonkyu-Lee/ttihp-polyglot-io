@@ -236,15 +236,18 @@ def run_edit(edit, src, lines, traces, regs, deadline):
         return "survived", ""
 
 
-def campaign(rev, seed, regs, jobs):
+def campaign(rev, seed, regs, jobs, files=None):
     started = time.monotonic()
     deadline = started + 3600
     with scratch() as root:
         tree, src, lines = sources(rev, root)
-        mutants = [e for f, content in lines.items() for e in edits(f, "".join(content))]
+        selected = set(files) if files is not None else set(lines)
+        if selected - lines.keys():
+            raise ValueError(f"unknown mutation files: {sorted(selected - lines.keys())}")
+        mutants = [e for f in sorted(selected) for e in edits(f, "".join(lines[f]))]
         if not mutants or len({e.key for e in mutants}) != len(mutants):
             raise ValueError("empty or duplicate edit set")
-        print(f"tree={tree} generated={len(mutants)} jobs={jobs}", flush=True)
+        print(f"tree={tree} generated={len(mutants)} jobs={jobs} files={sorted(selected)}", flush=True)
         baseline = compile_rtl(root, src, regs)
         traces = []
         for _, case in cases([seed]):

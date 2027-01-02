@@ -351,6 +351,13 @@ def address_faults():
               sticky + "assign data_we = last & (count[15] | wrapped);"),
         Fault("loader.data_zero", "serial", "loader.v", "assign data_we = last & count[15];",
               "assign data_we = last & count[15] & (|addr);"),
+        Fault("loader.high_first", "serial_high", "loader.v", "assign prog_we = last & ~count[15];",
+              "assign prog_we = last & ~count[15] & (~ui7 | (|addr));"),
+        Fault("loader.high_last", "serial_high", "loader.v", "assign data_we = last & count[15];",
+              "assign data_we = last & count[15] & ~(ui7 & (&addr));"),
+        Fault("loader.mode_edge", "serial_toggle", "loader.v", "wire strobe = load & ui1",
+              "reg mode_prev; always @(posedge clk) mode_prev <= ui7;\n"
+              "  wire strobe = load & (ui7 == mode_prev) & ui1"),
     ]
 
 
@@ -453,13 +460,16 @@ def main(argv=None):
     parser.add_argument("--rev", default="HEAD")
     parser.add_argument("--no-ports", action="store_true")
     parser.add_argument("--auto", action="store_true", help="generate single-site edits from RTL at --rev")
+    parser.add_argument("--auto-file", action="append", help="limit edits to this RTL file, repeatable")
     parser.add_argument("--jobs", type=int, default=min(os.cpu_count() or 1, 10))
     args = parser.parse_args(argv)
+    if args.auto_file and not args.auto:
+        parser.error("--auto-file requires --auto")
     if args.auto:
         if args.no_ports or args.jobs < 1:
             parser.error("--auto requires a positive worker count and the full RTL")
         from auto_mutations import campaign
-        return campaign(args.rev, args.seed, args.regs, args.jobs)
+        return campaign(args.rev, args.seed, args.regs, args.jobs, args.auto_file)
     faults = core_faults() + boundary_faults() + address_faults() + safety_faults(args.no_ports)
     faults += [f for f in coincidence_faults() if not args.no_ports or f.file == "core.v"]
     if not args.no_ports:

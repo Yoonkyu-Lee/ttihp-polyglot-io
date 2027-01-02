@@ -13,6 +13,22 @@ from stimulus import IDLE, directed, loader_edges, wait_edges
 
 
 class GenerationTest(unittest.TestCase):
+    def test_file_filter_cannot_drop_a_misspelled_source(self):
+        lines = {"loader.v": ["wire last = fire & ~rst;\n"], "other.v": ["wire n = a + b;\n"]}
+        case, trace = Mock(), Mock()
+        case.name = "serial_high"
+        with (patch.object(auto, "sources", return_value=("fixture", None, lines)),
+              patch.object(auto, "compile_rtl"), patch.object(auto, "reference", return_value=trace),
+              patch.object(auto, "cases", return_value=[(1, case)]),
+              patch.object(auto, "run_edit", return_value=("detected", "pins")) as run,
+              redirect_stdout(StringIO())):
+            trace.records = bytes(6)
+            with self.assertRaisesRegex(ValueError, "missing.v"):
+                auto.campaign("HEAD", 1, None, 1, ["loader.v", "missing.v"])
+            self.assertEqual(auto.campaign("HEAD", 1, None, 1, ["loader.v"]), 0)
+            self.assertEqual([c.args[0] for c in run.call_args_list],
+                             list(auto.edits("loader.v", lines["loader.v"][0])))
+
     def test_async_reset_event_is_distinct_from_reset_condition_and_data_mask(self):
         rtl = """always @(posedge clk or negedge rst_n)
   if (!rst_n) oe <= 8'h00;

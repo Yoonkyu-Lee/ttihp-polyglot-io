@@ -54,18 +54,26 @@ PORT.update(f"cfg.{arg}.{writer}.{increase}.{delta}"
             for arg, writer, increase, delta in product(range(3), range(4), range(2), (-1, 0, 1)))
 
 
-def serial(words):
+def serial(words, ui7="low"):
+    if ui7 not in ("low", "high", "toggle"):
+        raise ValueError(ui7)
     for _ in range(8):
         yield 128, 0, False
     for _ in range(4):
         yield 128, 0, True
+    # Reset and loading. Seven is coprime to the four samples per bit,
+    # so both edges cross every strobe phase after the initial hold.
+    mode = {"low": (0,), "high": (128,), "toggle": (128, 128, 128, 0, 0, 0, 0)}[ui7]
+    n = 0
     for word in words:
         for k in reversed(range(32)):
             bit = word >> k & 1
             for ui in (bit, bit | 2, bit | 2, bit):
-                yield ui, 0, True
+                yield ui | mode[n % len(mode)], 0, True
+                n += 1
     for _ in range(5):
-        yield 0, 0, True
+        yield mode[n % len(mode)], 0, True
+        n += 1
 
 
 def reset():
@@ -107,6 +115,7 @@ class Case:
     restart: bool = False
     restart_at: int = 253
     prelude: tuple = ()  # Optional first run, followed by another synchronized reset.
+    ui7: str = "low"
 
 
 def loader_edges(seed):
@@ -486,6 +495,9 @@ def required_boundaries():
 
 
 BOUNDARIES = required_boundaries()
+BOUNDARIES.update(f"loader.ui7.{mode}.{address}" for mode, address in product(
+    ("low", "high", "toggle"), (0, 1023, 1024, 2047, 2048)))
+BOUNDARIES.update(f"loader.ui7.edge.{level}.{phase}" for level, phase in product((0, 1), range(4)))
 BOUNDARIES.update(f"reset.load.{bank}.{when}" for bank in ("program", "data")
                   for when in ("before", "during"))
 BOUNDARIES.update(f"reset.store.before.{t}" for t in range(4))
