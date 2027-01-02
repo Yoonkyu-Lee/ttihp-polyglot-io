@@ -34,7 +34,7 @@ One numbering is used everywhere.
 
 After reset every `uio` pin is released and every `uo` pin is 1. Driving a pin sets level and direction in the same clock. The level bit of a released pin is not defined. Writing an input or an index above 23, and releasing a `uo` pin, do nothing. Ports read indices 24-31 as 0.
 
-**Open drain.** On a `uio` pin set to open drain, writing 1 releases the pin, whoever writes it, and makes its level bit 0. So between writes of 0 and 1 only the direction changes and the chip never drives the line high. Changing the setting does not change the pin until it is written again.
+**Open drain.** On a `uio` pin set to open drain, writing 1 releases the pin, whoever writes it, and makes its level bit 0. So between writes of 0 and 1 only the direction changes and the chip never drives the line high. Set a pin to open drain before driving it: after a push-pull 1, the first write still changes both bits. Changing the setting does not change the pin until it is written again.
 
 **Ownership.** The owner of a pin is the lowest-numbered port whose transmitter is enabled and whose output index is that pin. Only the owner changes an owned pin; writes by threads and other ports do nothing. A port changes no other pin, so a port whose transmitter is off never releases one. A pin keeps its level and direction when its owner changes.
 
