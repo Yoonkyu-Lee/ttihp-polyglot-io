@@ -3,7 +3,7 @@
 Polyglot IO is a small chip whose serial protocols are firmware. To speak a new protocol, load a new program; the hardware stays the same.
 
 - **Four threads** share one execution unit. Each runs one instruction every 4 clocks, always on its own clock, so the time from a pin to a reaction can be counted from the program.
-- **One serial port per thread** shifts words in and out on exact clocks: from a timer or from edges on any pin, with an optional gate pin, such as a chip select, that stops it and releases the output at once.
+- **One serial port per thread** shifts words in and out on exact clocks: from a timer or from edges on any pin, with an optional gate pin, such as a chip select, that stops it and releases its `uio` pin 2 to 3 clocks after the gate pad changes.
 - **Any port or thread can use any pin.** Inputs have a programmable glitch filter; `uio` pins can be open drain.
 - **Memory:** two SRAM macros, 1024 instructions of 32 bits and 1024 data words of 16 bits.
 
@@ -15,9 +15,9 @@ The clock is 60 MHz. The instruction set, with the exact clock of every effect, 
 
 **Load.** The memories lose their content without power, and Tiny Tapeout switches off designs that are not selected, so load after every selection:
 
-1. Hold `rst_n` low and `ui7` high for at least 8 clocks, release `rst_n`, and keep `ui7` for 4 more clocks.
+1. Set `ui1` low. Hold `rst_n` low and `ui7` high for at least 8 clocks, release `rst_n`, and keep `ui7` for 4 more clocks.
 2. Send every line as 32 bits, msb first: set `ui0`, then pulse `ui1`. Keep `ui1` high and low for at least 2 clocks each, and `ui0` stable from 1 clock before to 2 clocks after the rising edge.
-3. Hold `rst_n` low and `ui7` low for at least 8 clocks and release `rst_n`. The program starts, and all pins belong to it.
+3. Stop driving the `uio` pins from the board. Hold `rst_n` low and `ui7` low for at least 8 clocks, release `rst_n`, and keep `ui7` low for 4 more clocks. The program starts, and all pins belong to it.
 
 **Run.** Programs whose name ends in `_port` do the same with the serial ports and fewer threads.
 

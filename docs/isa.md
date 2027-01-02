@@ -34,7 +34,7 @@ One numbering is used everywhere.
 
 After reset every `uio` pin is released and every `uo` pin is 1. Driving a pin sets level and direction in the same clock. The level bit of a released pin is not defined. Writing an input or an index above 23, and releasing a `uo` pin, do nothing. Ports read indices 24-31 as 0.
 
-**Open drain.** On a `uio` pin set to open drain, writing 1 releases the pin, whoever writes it. Changing the setting does not change the pin until it is written again.
+**Open drain.** On a `uio` pin set to open drain, writing 1 releases the pin, whoever writes it, and makes its level bit 0. So between writes of 0 and 1 only the direction changes and the chip never drives the line high. Changing the setting does not change the pin until it is written again.
 
 **Ownership.** The owner of a pin is the lowest-numbered port whose transmitter is enabled and whose output index is that pin. Only the owner changes an owned pin; writes by threads and other ports do nothing. A port changes no other pin, so a port whose transmitter is off never releases one. A pin keeps its level and direction when its owner changes.
 
@@ -46,7 +46,7 @@ elif count >= f:     level = s; count = 0      # the new level is used in this s
 else:                count = count + 1
 ```
 
-Changing f keeps `count`. A pulse shorter than f clocks is removed and one of f + 1 clocks or more passes; in between, or when a sample catches an edge late, it can go either way.
+Changing f keeps `count`. A pulse shorter than f clocks is removed and one of f + 1 clocks or more passes; in between, or when a sample catches an edge late, it can go either way. With f = 3 a pulse of 50 ns at 60 MHz is such a case: firmware that must ignore it looks at the level again one slot later, as the I2C programs do.
 
 ## Encoding
 
@@ -158,6 +158,8 @@ elif active:              timer = timer - 1
 if not open:              active = 0; count = 0
 ```
 
+`STAMP` is the time of the latest edge, not of the word in the buffer: with an edge source it moves on with every further bit, also while that word waits for a `GET`.
+
 **Same clock.** Only one thread executes in a clock, so port instructions never meet each other. Against the port's own events in clock n:
 
 - `PUT` and `GET` look at `TXE`, `RXF` and `ABT` at the start of the clock. A word put in clock n can be loaded from clock n + 1 on.
@@ -186,6 +188,6 @@ So, without a filter, an external edge reaches a port output after 2 to 3 clocks
 
 ## Reset and loading
 
-`rst_n` low resets everything except the memories, which keep their contents, and the registers, which are undefined afterwards. It passes two flip-flops: clock 0 starts one clock after the rising edge that first samples it high (one more if the first flip-flop resolves late), and a reset begins with the same delay. Hold it, and `ui7`, for at least 8 clocks, and keep `ui7` for 4 clocks after it. If `ui7` is 0 when reset ends, thread t starts at address 256t. The memories are undefined after power-up, so the first reset must have `ui7` = 1.
+`rst_n` low resets everything except the memories, which keep their contents, and the registers, which are undefined afterwards. It passes two flip-flops: clock 0 starts one clock after the rising edge that first samples it high (one more if the first flip-flop resolves late), and a reset begins with the same delay. Only the `uio` pins do not wait for the clock: they are released as soon as `rst_n` is low and stay released until clock 0. From the first clock of the reset on, nothing is written to the memories. Hold it, and `ui7`, for at least 8 clocks, and keep `ui7` for 4 clocks after it. If `ui7` is 0 when reset ends, thread t starts at address 256t. The memories are undefined after power-up, so the first reset must have `ui7` = 1.
 
-If `ui7` is 1 when reset ends, the threads stay stopped and the chip loads: each rising edge of `ui1` shifts in `ui0`, msb first, 32 bits per word. Words 0-1023 go to program memory, words 1024-2047 to data memory (low 16 bits). Loading may stop after any word; word 2048 would be word 0 again. Hold `ui0` from 1 clock before to 2 clocks after the edge, and `ui1` high and low for at least 2 clocks each. Then reset again with `ui7` = 0. After reset all pins, including `ui0`, `ui1` and `ui7`, belong to the firmware.
+If `ui7` is 1 when reset ends, the threads stay stopped and the chip loads: each rising edge of `ui1` shifts in `ui0`, msb first, 32 bits per word. Words 0-1023 go to program memory, words 1024-2047 to data memory (low 16 bits). Loading may stop after any word; word 2048 would be word 0 again. Words that are not loaded keep what they had, and all four threads start at the next reset, so the image needs at least one instruction at 0, 256, 512 and 768; a jump to itself stops a thread. The assembler fills unused words with that. Hold `ui0` from 1 clock before to 2 clocks after the edge, and `ui1` high and low for at least 2 clocks each. Then reset again with `ui7` = 0. After reset all pins, including `ui0`, `ui1` and `ui7`, belong to the firmware.
