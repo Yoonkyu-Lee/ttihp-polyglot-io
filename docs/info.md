@@ -26,6 +26,7 @@ The clock is 60 MHz. The instruction set, with the exact clock of every effect, 
 | `uart.s`, `uart_port.s` | rx `ui2`, tx `uo0`, error `uo1`, break `uo2` | echoes every character; up to 1 Mbaud, 8 data bits, optional parity, 1 or 2 stop bits |
 | `spi_target.s`, `spi_target_port.s` | cs `ui3`, sck `ui4`, mosi `ui5`, miso `uio0` | sends 0x96, then each received byte plus 1; modes 0-3, 3 MHz |
 | `spi_controller.s`, `spi_controller_port.s` | go `uio5`, cs `uo3`, sck `uo4`, mosi `uo5`, miso `ui6` | on a rising edge of go, sends 4 bytes: 0x1D, then each time the byte it just received plus 1; modes 0-3, up to 3.75 MHz (7.5 MHz with the port) |
+| `usb_device.s` | D+ `uio0`, D- `uio1`, pull-up `uio2`; right `ui2`, left `ui3`, down `ui4`, up `ui5`, button `ui6` | low-speed USB mouse, moved by the inputs; `uo7` carries an internal signal |
 | `i2c_target.s` | sda `uio1`, scl `uio2` | 16 bytes of memory at address 0x50; 100 and 400 kHz |
 | `i2c_controller.s` | go `uio6`, sda `uio3`, scl `uio4` | on a rising edge of go, reads 4 bytes from register 0 of device 0x50 and writes their complement to register 8; 100 and 400 kHz, clock stretching, several controllers |
 
@@ -33,4 +34,4 @@ The speeds come from simulation with the checkers in `test/`, not from silicon.
 
 ## External hardware
 
-None for loading beyond the demo board, which has to drive `ui0`, `ui1`, `ui7` and the reset. I2C needs pull-up resistors to 3.3 V on sda and scl. The other programs need only the device to talk to.
+None for loading beyond the demo board, which has to drive `ui0`, `ui1`, `ui7` and the reset. I2C needs pull-up resistors to 3.3 V on sda and scl. USB needs a 1.5 kohm resistor from `uio2` to D- and a connector; whether the pad edges meet the USB limits without more parts is not known. The other programs need only the device to talk to.
