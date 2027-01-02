@@ -15,6 +15,10 @@
   "//": "Users have reported that values up to 80 worked well for them.",
   "PL_TARGET_DENSITY_PCT": 45,
 
+  "//": "Keep the initial placement out of the strip above the two SRAMs; buffers may still go there. Metal3 is the only horizontal routing layer and the SRAMs block it, so every net between a cell in the strip and the logic on the right shares 869 tracks.",
+  "//": "실험: global routing of 4e531b2 used 856 of them and of fc3d90d 918 (1389 overflows); with this 481 and 477, no overflow. Density 35 and 60 still overflowed.",
+  "PL_SOFT_OBSTRUCTIONS": [[0, 340, 670, 710.6]],
+
   "//": "CLOCK_PERIOD - Increase this in case you are getting setup time violations.",
   "//": "The value is in nanoseconds, so 16.667ns == 60MHz.",
   "CLOCK_PERIOD": 16.667,
@@ -139,7 +143,8 @@
   "//": "Absolute die size",
   "FP_SIZING": "absolute",
 
-  "GRT_ALLOW_CONGESTION": 1,
+  "//": "Changed from the template's 1: stop at global routing instead of spending hours on a detailed routing that cannot converge.",
+  "GRT_ALLOW_CONGESTION": 0,
 
   "IO_PIN_H_LENGTH": 2,
   "IO_PIN_V_LENGTH": 2,
@@ -152,6 +157,8 @@
 
   "//": "Clock",
   "RUN_CTS": 1,
+  "//": "um. 실험: by default the tree skipped a level on 2 of 9 placements (the same circuit and settings) and four buffers drove 16 loads each, over the library's limit of 8; with 150 none of the 9 did.",
+  "CTS_DISTANCE_BETWEEN_BUFFERS": 150,
 
   "//": "Don't generate power rings",
   "PDN_MULTILAYER": 0,
