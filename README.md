@@ -11,7 +11,7 @@ src/            RTL and hardening config
 fw/             assembler (asm.py) and protocol firmware (*.s)
 test/           reference model, pin checkers (check_*.py), RTL comparison and gate checks (gate.py)
 exam/           sealed exam: two protocols drawn before, and opened after, the design freeze
-docs/           datasheet source (info.md) and the instruction set (isa.md)
+docs/           datasheet source (info.md), the instruction set (isa.md), verification and use of AI (verification.md)
 .github/        CI: tests, GDS, precheck, gate-level test, docs
 .devcontainer/  local hardening environment from the template
 ```
