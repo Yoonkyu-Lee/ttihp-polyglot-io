@@ -133,8 +133,8 @@ def word(data, at):
     return int.from_bytes(data[at:at+2], "big")
 
 
-def datagram(frame, need):
-    """Frame starts at DA. Never include Ethernet pad in an IP/UDP check."""
+def mac_frame(frame, need):
+    """Return the first payload octet after validating the MAC envelope."""
     need("length", len(frame) >= 64, f"short MAC frame ({len(frame)} octets)")
     start = 14
     while word(frame, start-2) in (0x8100, 0x88a8) and start+4 <= len(frame)-4:
@@ -142,6 +142,12 @@ def datagram(frame, need):
     maximum = min(2000, start+1500+4)
     need("length", len(frame) <= maximum, f"MAC length {len(frame)} exceeds {maximum}")
     need("fcs", crc32(frame[:-4]) == int.from_bytes(frame[-4:], "little"), "bad Ethernet CRC-32")
+    return start
+
+
+def datagram(frame, need):
+    """Frame starts at DA. Never include Ethernet pad in an IP/UDP check."""
+    start = mac_frame(frame, need)
     need("address", frame[:6] == b"\xff"*6 and not frame[6] & 1,
          f"expected broadcast DA and individual SA, got {frame[:12].hex()}")
     need("order", word(frame, start-2) == 0x0800, "expected IPv4 EtherType 08 00, LSB first")
@@ -197,7 +203,7 @@ def clock_fit(points):
     return False
 
 
-def decode(start, edges, stop, need):
+def decode(start, edges, stop, need, unpack=datagram):
     """Edges are (crossing time, new polarity) excluding idle entry/exit."""
     need("preamble", len(edges) > 60, "too few transitions for preamble and SFD")
     # Alternating preamble bits transition only at their centers. Lock
@@ -240,7 +246,7 @@ def decode(start, edges, stop, need):
         need("tp_idl", FAST-2*JITTER-1 <= last-active[-1][1] <= SLOW+2*JITTER+1,
              "last zero did not return high at the cell boundary")
     need("tp_idl", 5*FAST-1 <= stop-last <= 9*SLOW+1, f"TP_IDL positive drive {stop-last} ps")
-    return datagram(frame, need), active[-1][1]+HALF
+    return unpack(frame, need), active[-1][1]+HALF
 
 
 class Violation(Exception):

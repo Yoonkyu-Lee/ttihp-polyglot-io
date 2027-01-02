@@ -16,6 +16,7 @@ from random import Random
 import sys
 
 import check_ethernet as ethernet
+import check_ethernet_rx as ether_rx
 import check_i2c as i2c
 import check_spi as spi
 import check_uart as uart
@@ -32,11 +33,11 @@ READY = 2000
 SETUP = 1 * NS
 SILICON = {f"I-{i}" for i in range(34, 42)}
 SILICON_LABEL = "실리콘에서만 잴 수 있음"
-MODULE = {m.Config: m for m in (uart, spi, i2c, usb, ethernet)}
+MODULE = {m.Config: m for m in (uart, spi, i2c, usb, ethernet, ether_rx)}
 
 # ISA indices, including the drive contribution on bidirectional inputs.
 PINS = {
-    "ethernet": {"tdp": 16, "tdm": 17, "go": 3},
+    "ethernet": {"tdp": 16, "tdm": 17, "go": 3, "rd": 2},
     "usb_device": {"dp": 8, "dm": 9, "pull": 10,
                    "right": 2, "left": 3, "down": 4, "up": 5, "button": 6},
     "uart": {"rx": 2, "tx": 16, "err": 17, "brk": 18},
@@ -48,7 +49,7 @@ PINS = {
 
 
 def settings(mod, c):
-    if mod is ethernet:
+    if mod in (ethernet, ether_rx):
         return "ethernet", {}
     if mod is usb:
         return "usb_device", {}
@@ -88,18 +89,21 @@ def size(program, data):
     return sum(w != 0x80040000 | a for a, w in enumerate(program))
 
 
-def tick(n):
-    return n * SECOND // HZ
+def tick(n, hz=HZ):
+    return n * SECOND // hz
 
 
-def ceiling(ps):
-    return -(-ps * HZ // SECOND)
+def ceiling(ps, hz=HZ):
+    return -(-ps * hz // SECOND)
 
 
 def phases(mod, c):
     """Keep the original 16-point grid and straddle all four thread slots."""
-    offsets = {i * 4 * SECOND // (16 * HZ) for i in range(16)}
-    if mod is ethernet:
+    hz = c.chip_hz if mod is ether_rx else HZ
+    offsets = {i * 4 * SECOND // (16 * hz) for i in range(16)}
+    if mod is ether_rx:
+        event = mod.first_edge(c)
+    elif mod is ethernet:
         event = c.requests[0][0]
     elif mod is usb:
         # Reset start is relative to attach. Attach crosses the output pad.
@@ -112,9 +116,9 @@ def phases(mod, c):
         event = 2000000 + (c.fall if c.role == "target" else 0)
     # First RX start, CS assertion, GO or resolved SDA START at FF1.
     arrival = event + c.phase + PAD
-    first = ceiling(arrival + SETUP // 2)
+    first = ceiling(arrival + SETUP // 2, hz)
     for n in range(first, first + 4):
-        offsets.add(tick(n) - arrival - SETUP // 2)
+        offsets.add(tick(n, hz) - arrival - SETUP // 2)
     return sorted(offsets)
 
 
@@ -128,6 +132,8 @@ def trials(mod, c, quick):
 
 
 def idle(mod, c):
+    if mod is ether_rx:
+        return {"go": 0, "rd": c.idle}
     if mod is ethernet:
         return {"go": 0}
     if mod is usb:
@@ -152,6 +158,7 @@ def driver(outputs, index):
 class Board:
     def __init__(self, mod, c, model, trace=None):
         self.model = model
+        self.hz = c.chip_hz if mod is ether_rx else HZ
         self.step = trace.step if trace else model.step
         self.sim = mod.bus(c) if mod in (i2c, usb) else Sim(c.seed)
         self.rng = Random(c.seed)
@@ -178,30 +185,30 @@ class Board:
         # Report rejects X in the public trace. Continue with a binary
         # sample so a contention failure still reaches the checker.
         arrival = s.now + PAD
-        n = ceiling(arrival)
-        if not s.now or tick(n) - arrival >= SETUP:
-            s.after(tick(n) - s.now, self.sample, i, value)
+        n = ceiling(arrival, self.hz)
+        if not s.now or tick(n, self.hz) - arrival >= SETUP:
+            s.after(tick(n, self.hz) - s.now, self.sample, i, value)
             return
         # A sub-clock pulse can have both edges before one sample. Use
         # one decision per flop per edge so the two cannot arrive reversed.
         if i not in self.captures or self.captures[i][0] != n:
-            self.captures[i] = n, tick(n + self.rng.getrandbits(1))
+            self.captures[i] = n, tick(n + self.rng.getrandbits(1), self.hz)
         s.after(self.captures[i][1] - s.now, self.sample, i, value)
 
     def run(self, end):
         # Batch only between board events. Every chip clock still executes.
         s, step = self.sim, self.step
-        n, stop = 0, ceiling(end) if end is not None else float("inf")
+        n, stop = 0, ceiling(end, self.hz) if end is not None else float("inf")
         outputs = self.outputs
         while n < stop:
-            if s.queue and s.next_time <= tick(n):
-                s.run(tick(n))
+            if s.queue and s.next_time <= tick(n, self.hz):
+                s.run(tick(n, self.hz))
                 if getattr(s, "finished", False):
                     self.outputs = outputs
                     return s.wave
             if end is None and not s.queue:
                 raise RuntimeError("adaptive peer stalled")
-            limit = min(stop, ceiling(s.next_time)) if s.queue else stop
+            limit = min(stop, ceiling(s.next_time, self.hz)) if s.queue else stop
             ui, uio = self.ui, self.uio
             while n < limit:
                 result = step(ui, uio)
@@ -210,7 +217,7 @@ class Board:
                     for p, i in self.drives:
                         value = driver(result, i)
                         if value != driver(outputs, i):
-                            s.after(tick(n) + PAD - s.now, s.drive, "dut", p, value)
+                            s.after(tick(n, self.hz) + PAD - s.now, s.drive, "dut", p, value)
                     outputs = result
                     break
         self.outputs = outputs
@@ -219,6 +226,8 @@ class Board:
 
 def horizon(mod, c):
     # Include the peer's recovery/idle tail and bound a stalled peer.
+    if mod is ether_rx:
+        return mod.horizon(c)
     if mod is ethernet:
         return c.duration+c.phase+c.phase_span
     if mod is uart:
@@ -241,7 +250,7 @@ def capture(mod, c, program, data, trace=None):
     for pin, v in idle(mod, c).items():
         if pin not in boot.sim.pulls:
             boot.sim.drive("peer", pin, v)
-    boot.run(tick(READY))
+    boot.run(tick(READY, boot.hz))
     board = Board(mod, c, model, trace)
     mod.peer(board.sim, c)
     return board.run(horizon(mod, c))
@@ -249,6 +258,12 @@ def capture(mod, c, program, data, trace=None):
 
 def responses(mod, c, w, report=None):
     worst = {}
+    if mod is ether_rx:
+        if report is None:
+            report = mod.check(w, c)
+        if report.worst_ps:
+            return {"rx_end_to_td": report.worst_ps, "td_skew": report.skew_ps}
+        return {}
     if mod is ethernet:
         if report is None:
             report = mod.check(w, c)
@@ -346,6 +361,8 @@ class Trial:
     times: dict
     clocks: int
     rtl_error: str = ""
+    collision: dict | None = None
+    pair: dict | None = None
 
 
 def run_trial(c, program, data, rtl=None):
@@ -357,9 +374,13 @@ def run_trial(c, program, data, rtl=None):
             trace = Trace(program, data)
         wave = capture(mod, c, program, data, trace)
         clocks = trace.compare(rtl, f"seed={c.seed} phase={c.phase} {c.name}", REGS) if rtl else 0
+        if mod is ether_rx and c.kinds == ("echo", "echo"):
+            pair = mod.measure_pair(wave, c)
+            return Trial(True, "", [], {"rx_end_to_td": pair["worst_ps"]}, clocks, pair=pair)
         report = mod.check(wave, c)
         reasons, missing = judge(mod, c, wave, report)
-        return Trial(True, " / ".join(reasons), missing, responses(mod, c, wave, report), clocks)
+        return Trial(True, " / ".join(reasons), missing, responses(mod, c, wave, report), clocks,
+                     collision=getattr(report, "collision", None))
     except (Exception, SystemExit) as exc:
         kind = ""
         if trace is not None:
@@ -387,7 +408,7 @@ def run_scene(mod, c, build=assemble, *, quick=False, pool=None, variant=None, r
     try:
         if mod is uart and (c.bits != 8 or c.stop not in (1, 2)):
             raise ValueError("UART firmware contract only supports eight data bits and 1 or 2 stops")
-        path = ethernet_source if mod is ethernet and ethernet_source else source(role, variant)
+        path = ethernet_source if mod in (ethernet, ether_rx) and ethernet_source else source(role, variant)
         row["source"] = path.name
         program, data = build(path, **defines)
         row["words"] = size(program, data)
@@ -396,6 +417,13 @@ def run_scene(mod, c, build=assemble, *, quick=False, pool=None, variant=None, r
         results = dispatch(run_trial, cases, repeat(program), repeat(data), repeat(rtl))
         missing = set()
         for case, result in zip(cases, results, strict=True):
+            if result.collision is not None:
+                obs = row.setdefault("collision", dict(observed=0, jam=0, retry=0, unsupported=0))
+                obs["observed"] += 1
+                obs["jam"] += result.collision["jam"]
+                obs["retry"] += result.collision["retry"]
+                obs["unsupported"] += result.collision["status"] == ether_rx.NO_CSMA
+                obs["status"] = ether_rx.NO_CSMA if obs["unsupported"] else "jam/retry 관측"
             row["rtl_clocks"] += result.clocks
             row["rtl_timeouts"] += result.rtl_error == "timeout"
             row["rtl_mismatches"] += result.rtl_error == "mismatch"
@@ -448,12 +476,87 @@ def quick_scene(c, variant, rtl, ethernet_source=None):
                      ethernet_source=ethernet_source)
 
 
+def ethernet_limits(args, pool, rtl):
+    """Opt-in RX measurements. A missed reply is data, a failed run is an error."""
+    path = args.ethernet_source or source("ethernet", args.variant)
+    report = dict(status="MEASURED", source=path.name, rx_window_us=args.rx_window_us,
+                  chip_hz=ether_rx.CHIP_HZ, trials=0, misses=0, worst_ps={}, measurements={})
+
+    def selected(name):
+        return ("ethernet.rx."+name).startswith(tuple(args.prefix))
+
+    def probe(name, value, **changes):
+        # Stop a rejected setting early. A successful setting must pass
+        # every selected phase and seed with both idle polarities.
+        cases = []
+        for idle_level in (0, 1):
+            kinds = ("echo", "echo") if name == "pair" else ("echo",)
+            c = ether_rx.Config("ethernet.rx."+name, kinds, idle=idle_level, grade=LIMIT,
+                                window=args.rx_window_us*1000*NS, **changes)
+            cases.extend(trials(ether_rx, c, args.quick))
+        dispatch = pool.map if pool else map
+        batch = args.jobs or (1 if args.quick else 12)
+        for i in range(0, len(cases), batch):
+            group = cases[i:i+batch]
+            missed = False
+            for result in dispatch(run_trial, group, repeat(program), repeat(data), repeat(rtl)):
+                if not result.executed or result.rtl_error:
+                    raise RuntimeError(result.reason)
+                report["trials"] += 1
+                if result.pair is not None:
+                    obs = values.setdefault("pair", dict(replies=[0, 0, 0], invalid=0,
+                                                         overlap=0, unsupported=0))
+                    obs["replies"][result.pair["replies"]] += 1
+                    for key in ("invalid", "overlap", "unsupported"):
+                        obs[key] += result.pair[key]
+                    if obs["unsupported"]:
+                        obs["status"] = ether_rx.NO_CSMA
+                if result.reason:
+                    report["misses"] += 1
+                    missed = True
+                else:
+                    maxima(report["worst_ps"], result.times)
+            if missed:
+                return False
+        if not args.json:
+            print("MEASURED", name, value, flush=True)
+        return True
+
+    try:
+        program, data = assemble(path)
+        values = report["measurements"]
+        if selected("size"):
+            # MTU 1500 less IPv4 and ICMP headers. A size-dependent
+            # alignment or padding bug need not be monotone.
+            values["max_echo_bytes"] = next((n for n in range(1472, -1, -1)
+                                             if probe("size", n, size=n)), None)
+        if selected("jitter"):
+            passed = [ps for ps in range(0, 24001, 500)
+                      if probe("jitter", ps, size=56, jitter=ps, ppm=-100)]
+            values.update(jitter_step_ps=500, jitter_pass_ps=passed,
+                          max_tested_jitter_ps=max(passed, default=None))
+        if selected("latency"):
+            values["latency_echo_bytes"] = [n for n in (4, 32, 33, 56)
+                                             if probe("latency", n, size=n)]
+        if selected("pair"):
+            probe("pair", "96 BT")
+    except (Exception, SystemExit) as exc:
+        report.update(status="ERROR", reason=str(exc).replace(str(ROOT), "."))
+    if not report["trials"]:
+        report["status"] = "ERROR"
+    print(json.dumps(report, sort_keys=True, ensure_ascii=args.json))
+    return int(report["status"] == "ERROR")
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("prefix", nargs="*")
     parser.add_argument("--grade", choices=(REQUIRED, RECOMMENDED, LIMIT, OPTIONAL, "usb", "ethernet"),
-                        help="USB and Ethernet are opt-in grades (use --quick for one trial)")
-    parser.add_argument("--ethernet-source", type=Path, help="TX assembly file (default fw/ethernet.s)")
+                        help="USB and Ethernet are opt-in grades. Use ethernet.rx --grade limit "
+                             "for size, jitter, latency and two-request measurements")
+    parser.add_argument("--ethernet-source", type=Path, help="Ethernet assembly file (default fw/ethernet.s)")
+    parser.add_argument("--rx-window-us", type=int, default=2000,
+                        help="Ethernet observation time after the last request, not an RFC deadline")
     parser.add_argument("--json", action="store_true")
     parser.add_argument("--variant", choices=("port",), help="prefer the role's _port.s when present")
     parser.add_argument("--rtl", action="store_true", help="also replay every sampled clock in Icarus")
@@ -461,8 +564,11 @@ def main(argv=None):
     parser.add_argument("--quick", action="store_true", help="one original phase and seed per scene")
     parser.add_argument("--jobs", type=int, help="worker processes (1 for serial execution)")
     args = parser.parse_args(argv)
-    if args.ethernet_source and args.grade != "ethernet":
-        parser.error("--ethernet-source requires --grade ethernet")
+    limits = args.grade == LIMIT and args.prefix and all(p.startswith("ethernet") for p in args.prefix)
+    if args.ethernet_source and args.grade != "ethernet" and not limits:
+        parser.error("--ethernet-source requires --grade ethernet or ethernet --grade limit")
+    if args.rx_window_us <= 0:
+        parser.error("--rx-window-us must be positive")
     if args.rtl_rev and not args.rtl:
         parser.error("--rtl-rev requires --rtl")
     if args.jobs is not None and args.jobs < 1:
@@ -481,14 +587,19 @@ def main(argv=None):
             work = stack.enter_context(scratch())
             rtl = compile_rtl(work, snapshot(work, args.rtl_rev), REGS)
         pool = stack.enter_context(ProcessPoolExecutor(jobs)) if jobs > 1 else None
+        if limits:
+            return ethernet_limits(args, pool, rtl)
         selected = []
-        candidates = ((separate, c) for c in separate.scenes()) if separate else scenes()
+        if separate is ethernet:
+            candidates = ((m, c) for m in (ethernet, ether_rx) for c in m.scenes())
+        else:
+            candidates = ((separate, c) for c in separate.scenes()) if separate else scenes()
         for mod, c in candidates:
             if c.grade == REQUIRED:
                 required.add(c.name)
             if args.grade and c.grade != args.grade or args.prefix and not c.name.startswith(tuple(args.prefix)):
                 continue
-            selected.append(c)
+            selected.append(replace(c, window=args.rx_window_us*1000*NS) if mod is ether_rx else c)
             if separate:
                 required.add(c.name)
         if pool and args.quick:
@@ -505,8 +616,12 @@ def main(argv=None):
                 first = row["first_failure"]
                 detail = f"phase={first['phase_ps']}ps seed={first['seed']}" if first else ""
                 print(row["status"], row["name"], f"failed {row['failed_trials']}/{row['trials']}",
-                      detail, row["reason"], flush=True)
+                      detail, row["reason"], row.get("collision", ""), flush=True)
     report = summarize(rows, required, args.quick)
+    if any(isinstance(c, ether_rx.Config) for c in selected):
+        report.update(rx_window_us=args.rx_window_us, chip_hz=ether_rx.CHIP_HZ)
+        if not args.json:
+            print("RD observation tail (us)", args.rx_window_us, "RX chip Hz", ether_rx.CHIP_HZ)
     if args.json:
         print(json.dumps(report, sort_keys=True))
     else:

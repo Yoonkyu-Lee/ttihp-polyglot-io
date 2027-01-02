@@ -6,6 +6,7 @@ from random import Random
 from struct import pack
 
 import check_ethernet as eth
+import check_ethernet_rx as eth_rx
 import check_uart as uart
 import check_spi as spi
 import check_i2c as i2c
@@ -313,8 +314,8 @@ def capture(mod, c, wrong_edge=False, clock=None, reverse=False):
 
 
 def exercised(m, c):
-    if m is eth:
-        return eth.exercised(c)
+    if m in (eth, eth_rx):
+        return m.exercised(c)
     if m == usb:
         return usb.exercised(c)
     if m == uart:

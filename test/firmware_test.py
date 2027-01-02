@@ -228,17 +228,21 @@ class BoardTest(unittest.TestCase):
 class RunnerTest(unittest.TestCase):
     def test_ethernet_has_a_separate_manifest_and_selectable_source(self):
         eth = fw.ethernet
-        self.assertFalse(any(m is eth for m, _ in fw.scenes()))
+        self.assertFalse(any(m in (eth, fw.ether_rx) for m, _ in fw.scenes()))
         self.assertEqual(sum(c.grade == REQUIRED for _, c in fw.scenes()), 129)
         self.assertEqual(len(list(fw.usb.scenes())), 6)
+        from ethernet_rx_test import capture as rx_capture
+        manifest = [c.name for m in (eth, fw.ether_rx) for c in m.scenes()]
+        self.assertEqual(len(set(manifest)), 48)
         def fake_scene(mod, c, **kwargs):
-            self.assertIs(mod, eth)
+            self.assertIs(mod, fw.ether_rx if c.name.startswith("ethernet.rx.") else eth)
             self.assertEqual(settings(mod, c), ("ethernet", {}))
-            with patch.object(fw, "capture", return_value=ethernet_capture(c)):
+            wave = ethernet_capture(c) if mod is eth else rx_capture(c)
+            with patch.object(fw, "capture", return_value=wave):
                 return run_scene(mod, c, idle, **kwargs)
         with patch.object(fw, "run_scene", side_effect=fake_scene):
             for args, names, file in (
-                    ([], [c.name for c in eth.scenes()], "ethernet.s"),
+                    ([], manifest, "ethernet.s"),
                     (["ethernet.repeat", "--ethernet-source", "fw/transmit.s"],
                      ["ethernet.repeat"], "transmit.s"),
                     (["ethernet.unknown"], [], None)):
@@ -251,6 +255,9 @@ class RunnerTest(unittest.TestCase):
                 self.assertEqual([r["name"] for r in result["scenes"]], names)
                 for row in result["scenes"]:
                     self.assertEqual(row["source"], file)
+                    if row["name"].startswith("ethernet.rx."):
+                        self.assertEqual(row["status"], "PASS")
+                        continue
                     self.assertEqual(row["worst_ps"]["td_skew"], 0)
                     if row["name"] == "ethernet.spacing":
                         self.assertIn(row["worst_ps"]["go_to_td"], (7300000, 7350000))
