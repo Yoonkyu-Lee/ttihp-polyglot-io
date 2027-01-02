@@ -375,6 +375,41 @@ def config_faults():
     ]
 
 
+def safety_faults(no_ports=False):
+    """Pins / Open drain and Reset and loading, including the last live write."""
+    last = "(count[4:0] == 5'd31) & ~rst"
+    level = "v[7:0] & d[7:0] & ~od"
+    faults = [
+        Fault("reset.clock_only", "reset_stopped", "pins.v", "posedge clk or negedge rst_n", "posedge clk"),
+        Fault("reset.pad_delay", "reset_between", "project.v", ".rst_n(rst_n)", ".rst_n(~rst)"),
+        Fault("reset.high_bit", "reset_stopped", "pins.v", "if (!rst_n) uio_oe <= 8'h00;",
+              "if (!rst_n) uio_oe <= uio_oe & 8'h80;"),
+        Fault("reset.release", "reset_between", "pins.v", "else if (rst) uio_oe <= 8'h00;",
+              "else if (rst) uio_oe <= 8'h80;"),
+        Fault("od.level", "od_out", "pins.v", level, "v[7:0] & d[7:0]"),
+        Fault("od.retain_high", "od_wait", "pins.v", "uio_out & ~d[7:0]",
+              "uio_out & ~(d[7:0] & ~(od & v[7:0]))"),
+        Fault("loader.reset_program", "rst_load_program_0", "loader.v", last,
+              "(count[4:0] == 5'd31) & (~rst | ~count[15])"),
+        Fault("loader.reset_data", "rst_load_data_0", "loader.v", last,
+              "(count[4:0] == 5'd31) & (~rst | count[15])"),
+        Fault("loader.early_program", "rst_load_program_1", "project.v",
+              ".A_WEN(load_prog)", ".A_WEN(load_prog & rst_sync[0])"),
+        Fault("loader.early_data", "rst_load_data_1", "project.v",
+              ".A_WEN(load_data | data_we)", ".A_WEN((load_data & rst_sync[0]) | data_we)"),
+        Fault("reset.early_store", "rst_ST_3_1", "project.v",
+              ".A_WEN(load_data | data_we)", ".A_WEN(load_data | (data_we & rst_sync[0]))"),
+    ]
+    if not no_ports:
+        faults += [
+            Fault("od.port_level", "od_shift", "pins.v", level,
+                  "v[7:0] & d[7:0] & (~od | {8{|port_drive}})"),
+            Fault("od.mask_msb", "od_sched", "pins.v", level,
+                  "v[7:0] & d[7:0] & {1'b1, ~od[6:0]}"),
+        ]
+    return faults
+
+
 def validate(faults, no_ports):
     names = {fault.name for fault in faults}
     rules = CORE_RULES if no_ports else CORE_RULES | PORT_RULES
@@ -425,7 +460,7 @@ def main(argv=None):
             parser.error("--auto requires a positive worker count and the full RTL")
         from auto_mutations import campaign
         return campaign(args.rev, args.seed, args.regs, args.jobs)
-    faults = core_faults() + boundary_faults() + address_faults()
+    faults = core_faults() + boundary_faults() + address_faults() + safety_faults(args.no_ports)
     faults += [f for f in coincidence_faults() if not args.no_ports or f.file == "core.v"]
     if not args.no_ports:
         faults += port_faults() + ownership_faults() + config_faults()

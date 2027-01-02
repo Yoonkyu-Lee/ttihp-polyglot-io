@@ -13,6 +13,24 @@ from stimulus import IDLE, directed, loader_edges, wait_edges
 
 
 class GenerationTest(unittest.TestCase):
+    def test_async_reset_event_is_distinct_from_reset_condition_and_data_mask(self):
+        rtl = """always @(posedge clk or negedge rst_n)
+  if (!rst_n) oe <= 8'h00;
+  else if (rst) oe <= 8'h00;
+  else oe <= drive;
+wire last = strobe & (count[4:0] == 5'd31) & ~rst;
+assign level = value & ~od;
+"""
+        edits = list(auto.edits("pins.v", rtl))
+        sites = {(e.line, e.rule, e.before, e.after) for e in edits}
+        self.assertIn((1, "sensitivity", "or negedge rst_n", ""), sites)
+        self.assertIn((1, "polarity", "negedge", "posedge"), sites)
+        self.assertIn((2, "invert", "!", ""), sites)
+        self.assertIn((3, "invert", "rst", "!rst"), sites)
+        self.assertIn((5, "omit", "~rst", "1'b1"), sites)
+        self.assertIn((6, "invert", "~", ""), sites)
+        self.assertFalse(any("posedge clk" in e.before for e in edits))
+
     def test_one_site_at_a_time_and_comments_do_not_move_offsets(self):
         rtl = """// a == b
 module demo;

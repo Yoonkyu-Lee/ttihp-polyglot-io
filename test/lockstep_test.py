@@ -303,6 +303,18 @@ class StimulusTest(unittest.TestCase):
         self.assertFalse(reference(case).model.hits["filter.noise"])
         self.assertTrue(reference(resize_filter(37)).model.hits["filter.resize"])
 
+    def test_safety_edits_target_both_sides_of_reset_and_each_od_writer(self):
+        for no_ports in (False, True):
+            faults = mutations.safety_faults(no_ports)
+            expected = {"reset_stopped", "reset_between", "od_out", "od_wait"}
+            expected.update(f"rst_load_{bank}_{prior}" for bank in ("program", "data") for prior in (0, 1))
+            if not no_ports:
+                expected.update(("od_shift", "od_sched"))
+            covered = {f.case for f in faults}
+            self.assertTrue(expected <= covered)
+            self.assertTrue(any(c.startswith("rst_ST_") and c.endswith("_1") for c in covered))
+            self.assertEqual(len({(f.file, f.before, f.after) for f in faults}), len(faults))
+
     def test_missing_mutation_families_and_ambiguous_edits_are_errors(self):
         faults = mutations.core_faults() + mutations.boundary_faults()
         mutations.validate(faults, True)

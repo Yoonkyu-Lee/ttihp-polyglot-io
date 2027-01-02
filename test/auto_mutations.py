@@ -100,6 +100,11 @@ def edits(file, source):
 
 
 def sites(line, widths):
+    # The second event can be the only way to release a pin with clk stopped.
+    for event in re.finditer(r"\bor\s+(posedge|negedge)\s+\w+\b", line):
+        yield "sensitivity", event.start(), event[0], ""
+        other = "posedge" if event[1] == "negedge" else "negedge"
+        yield "polarity", event.start(1), event[1], other
     nba = NBA.search(line)
     # A relational <= in a predicate is not a procedural assignment.
     if nba and (line[:nba.start()].count("(") != line[:nba.start()].count(")") or
@@ -147,8 +152,8 @@ def sites(line, widths):
         for replacement in PEERS.get(m[0], []):
             if nba or not re.search(rf"\b{replacement}\b", line[left[0]:left[1]]):
                 yield "signal", m.start(), m[0], replacement
-    for m in re.finditer(r"~(?=[a-zA-Z_(])", expr):
-        yield "invert", m.start(), "~", ""
+    for m in re.finditer(r"[~!](?=[a-zA-Z_(])", expr):
+        yield "invert", m.start(), m[0], ""
     for m in re.finditer(r"\bif\s*\(\s*(\w+)\s*\)", expr):
         yield "invert", m.start(1), m[1], "!"+m[1]
     # Remove each atomic operand once, using the neutral value of its own
@@ -168,24 +173,25 @@ def sites(line, widths):
 
 # Only a reviewed edit on this exact source tree may be classified equivalent.
 EQUIVALENT = {
-    "aeedf0ef37ab8ba6dbaafbfaabbc566160a477cf": {
-        "core:56:28:operator": "The thread index is modulo four, so +2 and -2 coincide.",
-        "core:129:12:constant": "Every enabled write replaces y3, including LD via data4.",
-        "inputs:35:20:constant": "Reset sets f=0. The first sample clears count before any CFG.",
-        "pins:51:7:delete": "Reset releases UIO. A subsequent drive writes its level with OE.",
-        "pins:51:18:constant": "UIO bit 0 is released until a write also sets its level.",
-        "port:47:61:constant": "Early is ignored with TX off. Enabling TX rewrites early.",
-        "port:48:60:constant": "The data index is unused until an RX write replaces it.",
-        "port:49:49:constant": "The gate index is unused until CTL enables and rewrites it.",
-        "port:80:20:omit": "Full implies TX enabled. A disabling TX write empties the buffer.",
-        "port:90:31:constant": "Load starts active. Any exit to edge-idle overwrites owed before use.",
-        "port:133:22:omit": "An external sample is already a matching edge or uses both edges.",
-        "port:136:48:width": "Before a sample at most 15 bits are live in partial.",
-        "port:144:7:delete": "A timer start follows reset, completion, gate abort or false start, all at count zero.",
-        "port:149:21:width": "Bit 15 first appears on completion. The buffer takes joined directly.",
-        "port:175:34:signal.owed": "Full excludes ABT. Concurrent full and owed resolve by the next clock, before another PUT.",
-        "project:82:34:signal.prev": "UI0 is held from one clock before the strobe through two after.",
-        "project:82:62:signal.prev": "UI7 is held throughout reset and four clocks beyond it.",
+    "3c04f0c700e5b94718c5aea4af07a0fd40efface": {
+        "core:56:28:operator": "Changing -2 to +2 adds four, discarded by the two-bit thread index.",
+        "core:129:12:constant": "A live register result overrides the default y3 or selects data4 for LD.",
+        "inputs:35:20:constant": "With reset length zero, count 0 and 1 both select s and clear on the first sample.",
+        "pins:52:7:delete": "Asynchronous OE clear hides the retained level until d replaces it, including OD writes.",
+        "pins:52:18:constant": "The reset level of released UIO0 is unspecified. Its first OD 1 writes zero via ~od.",
+        "pins:65:19:delete": "The pad already cleared OE. Holding zero through the synchronized reset gives the same OE.",
+        "port:47:61:constant": "Only tx_early changes. TX is disabled until a TX write sets both fields.",
+        "port:48:60:constant": "No bit_in can be sampled before enabling RX also sets rx_data.",
+        "port:49:49:constant": "The reset gate index cannot affect open while gated=0. CTL sets both.",
+        "port:80:20:omit": "Only an enabled PUT sets full, and any TX configuration clears full.",
+        "port:90:31:constant": "Load asserts active, masking owed until back, an empty request or a reset/closure replaces it.",
+        "port:133:22:omit": "An external sample requires rx_sel, which contradicts the remaining false-start predicate.",
+        "port:136:48:width": "A nonempty so_far has no more than 15 bits. Count zero forces all bits to zero.",
+        "port:144:7:delete": "Timer mode enters idle with count zero, including false starts. Switching modes resets RX.",
+        "port:149:21:width": "The sixteenth bit goes directly from joined to word. Count then clears before partial is read.",
+        "port:175:34:signal.owed": "Closing clears full on ABT. PUT plus empty ask can set full and owed for only one slot before load or back.",
+        "project:84:34:signal.prev": "Even on the last valid pre-reset strobe, the UI0 setup/hold window covers both samples.",
+        "project:84:62:signal.prev": "The loader latches UI7 during reset. Its eight-clock hold and four extra clocks cover prev and pin.",
     }
 }
 
