@@ -7,6 +7,7 @@ import unittest
 from unittest.mock import patch
 
 import firmware as fw
+from check_test import usb_capture
 from firmware import Board, capture, driver, i2c, responses, run_scene, settings, spi, tick, uart
 from model import Model
 from pins import REQUIRED, Wave, X, Z
@@ -37,6 +38,29 @@ def slot_sensitive(*args, **kwargs):
 
 
 class BoardTest(unittest.TestCase):
+    def test_usb_attach_and_pins_from_clock_zero(self):
+        # WAIT (always) drive uio2 high, then sample all pins.
+        for i, pin in enumerate(("right", "left", "down", "up", "button")):
+            m = Model(*image(0x98335000, 0x50000000))
+            board = Board(fw.usb, fw.usb.Config(), m)
+            board.sim.drive("peer", pin, 1)
+            w = board.run(tick(14))
+            self.assertEqual(m.regs[0][0], 0x600 | 4 << i)
+            self.assertEqual(w.events("pull"), [(0, 0), (tick(4)+5000, 1)])
+            self.assertEqual(w.events("dm"), w.events("pull"))
+            self.assertEqual(w.events("dp"), [(0, 0)])
+            self.assertEqual(w.at("dm", w.end, "dut"), Z)
+
+    def test_usb_model_drives_pair_then_releases_under_pull(self):
+        # Set pull-up, drive K, release D+ and D-.
+        m = Model(*image(0x98335000, 0x10050001, 0x60000300, 0x60000302))
+        board = Board(fw.usb, fw.usb.Config(), m)
+        w = board.run(tick(20))
+        self.assertEqual(w.events("dp"), [(0, 0), (tick(12)+5000, 1), (tick(16)+5000, 0)])
+        self.assertEqual(w.events("dm")[-2:], [(tick(12)+5000, 0), (tick(16)+5000, 1)])
+        for pin in ("dp", "dm"):
+            self.assertEqual(w.events(pin, "dut")[-1], (tick(16)+5000, Z))
+
     def test_clock_no_cumulative_rounding(self):
         self.assertEqual([tick(i) for i in (0, 1, 2, 3, 60, 60000000)],
                          [0, 16666, 33333, 50000, 1000000, 10**12])
@@ -190,6 +214,43 @@ class BoardTest(unittest.TestCase):
 
 
 class RunnerTest(unittest.TestCase):
+    def test_usb_is_opt_in_and_has_its_own_manifest(self):
+        self.assertFalse(any(mod is fw.usb for mod, _ in fw.scenes()))
+        self.assertEqual(sum(c.grade == REQUIRED for _, c in fw.scenes()), 129)
+        def fake_scene(mod, c, **kwargs):
+            self.assertIs(mod, fw.usb)
+            self.assertEqual(settings(mod, c), ("usb_device", {}))
+            w, _ = usb_capture(c)
+            with patch.object(fw, "capture", return_value=w):
+                return run_scene(mod, c, idle, **kwargs)
+        with patch.object(fw, "run_scene", side_effect=fake_scene):
+            for prefix in ([], ["usb.hid"], ["usb.unknown"]):
+                out = StringIO()
+                with redirect_stdout(out):
+                    rc = fw.main(["--grade", "usb", "--quick", "--json", *prefix])
+                report = json.loads(out.getvalue())
+                self.assertEqual(rc, int(prefix == ["usb.unknown"]), report)
+                self.assertEqual(report["missing_required"], [])
+                self.assertEqual([row["name"] for row in report["scenes"]],
+                                 [c.name for c in fw.usb.scenes() if not prefix or c.name in prefix])
+                for row in report["scenes"]:
+                    self.assertEqual(row["source"], "usb_device.s")
+                    self.assertEqual(row["worst_ps"], {"eop_to_sop": 2666667})
+
+    def test_usb_failure_includes_rule_and_stops_the_adaptive_peer(self):
+        def reject(sim, c):
+            # A device already attached at reset fails immediately.
+            sim.drive("dut", "pull", 1)
+            original(sim, c)
+        original = fw.usb.peer
+        with patch.object(fw.usb, "peer", reject):
+            w = capture(fw.usb, fw.usb.Config(), *image())
+        self.assertEqual(w.end, 0)
+        with patch.object(fw, "capture", return_value=w):
+            row = run_scene(fw.usb, fw.usb.Config(), idle, quick=True)
+        self.assertEqual((row["status"], row["executed_trials"]), ("FAIL", 1))
+        self.assertIn("attach", row["reason"])
+
     def test_own_only_for_controller_arbitration_at_own_address(self):
         for mod, c in fw.scenes():
             defines = settings(mod, c)[1]

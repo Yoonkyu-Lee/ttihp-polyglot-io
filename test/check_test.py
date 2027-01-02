@@ -7,6 +7,7 @@ from random import Random
 import check_uart as uart
 import check_spi as spi
 import check_i2c as i2c
+import check_usb as usb
 from pins import NS, SECOND, REQUIRED, RECOMMENDED, LIMIT, Z, X, Sim, Wave, resolve
 
 MODULES = uart, spi, i2c
@@ -310,6 +311,8 @@ def capture(mod, c, wrong_edge=False, clock=None, reverse=False):
 
 
 def exercised(m, c):
+    if m == usb:
+        return usb.exercised(c)
     if m == uart:
         if c.tx_break:
             return {"U-13"}
@@ -723,3 +726,399 @@ class Bad(unittest.TestCase):
 def tearDownModule():
     print(f"{len(CASES)} scenes ({len(NAMES)} required), "
           f"{len(NAMES)*len(CLOCKS)*len(SEEDS)} clocked cases, {len(FAULTS)} defects")
+    faults = sum(len(v.split()) for group in USB_FAULTS.values() for v in group.values())
+    print(f"USB separately: {len(USB_FAULTS)} scenes, {len(usb.IDS)} rules, {faults} fault cases")
+
+
+
+# USB 2.0 §8.3.5. This responder shifts MSB-first and checks fixed residuals.
+# The host uses reflected CRCs and reconstructs runs between crossings.
+def remainder(bits, width, polynomial):
+    mask = (1 << width)-1
+    value = mask
+    for bit in bits:
+        feedback = bit ^ (value >> (width-1))
+        value = (value << 1) & mask
+        if feedback:
+            value ^= polynomial
+    return value
+
+
+class BootMouse:
+    """Independent pin responder. Only sees the resolved bus and the five inputs."""
+
+    device = bytes.fromhex("12 01 00 02 00 00 00 08 09 12 01 00 00 01 00 00 00 01")
+    layout = bytes.fromhex("05 01 09 02 a1 01 09 01 a1 00 05 09 19 01 29 03 15 00 "
+                           "25 01 95 03 75 01 81 02 95 01 75 05 81 01 05 01 09 30 "
+                           "09 31 15 81 25 7f 75 08 95 02 81 06 c0 c0")
+    period = SECOND/1_500_000
+
+    def __init__(self, s, fault=""):
+        self.s, self.fault = s, fault
+        self.address = self.config = self.idle = self.last_button = 0
+        self.protocol = 1
+        self.toggle = 0xc3
+        self.token = self.pending = self.ack = None
+        self.start = self.low = None
+        self.halted = self.tx = self.busy = False
+        self.old = (0, 0)
+        self.resets = 0
+        for pin in ("dp", "dm", "pull"):
+            s.drive("dut", pin, Z)
+        if fault != "absent":
+            s.after(0 if fault == "early_attach" else 4000*NS, s.drive, "dut", "pull", 1)
+        if fault == "drop_pull":
+            s.after(110*usb.MS, s.drive, "dut", "pull", 0)
+        if fault == "chatter":
+            s.after(7*usb.MS, self.send, 0xd2)
+        for p in ("dp", "dm"):
+            s.listen(p, self.edge)
+
+    def edge(self, value):
+        s = self.s
+        level = s.read("dp"), s.read("dm")
+        if self.tx or level == self.old:
+            return
+        self.old = level
+        if level == (0, 0):
+            self.low = s.now
+        elif level == (0, 1) and self.low is not None:
+            if s.now-self.low >= 2500*NS:
+                self.resets += 1
+                if self.fault != "reset" or self.resets == 1:
+                    self.config = self.address = 0
+                    self.protocol = 1
+                    self.pending = self.token = self.ack = None
+                    self.toggle = 0xc3
+            elif self.start is not None:
+                self.accept()
+            elif self.fault == "keep":
+                self.send(0xd2)
+            self.low = self.start = None
+        elif level == (1, 0) and self.start is None:
+            self.start = s.now
+
+    def accept(self):
+        # Sample at cell centres seeded by SOP. The specified host drift over
+        # one low-speed packet is less than a tenth of a bit.
+        n = round((self.low-self.start)/self.period)
+        last, raw, ones = 0, [], 0
+        for i in range(n):
+            at = self.start+round((i+0.5)*self.period)
+            dp = self.s.wave.at("dp", at)
+            bit = int(dp == last)
+            last = dp
+            if ones == 6:
+                if not bit:
+                    ones = 0
+                    continue
+                if self.fault == "bad_stuff" or self.fault == "token_stuff" and n < 48:
+                    self.send(0xd2)
+                return
+            ones = ones+1 if bit else 0
+            raw.append(bit)
+        if len(raw) % 8 or len(raw) < 16:
+            if self.fault == "short":
+                self.send(0xd2)
+            return
+        data = bytes(int("".join(map(str, raw[i:i+8][::-1])), 2) for i in range(0, len(raw), 8))
+        if data[0] != 128:
+            return
+        pid = data[1]
+        if pid >> 4 ^ pid & 15 != 15:
+            if self.fault == "bad_pid":
+                self.send(0xd2)
+            if self.fault == "corrupt_ack" and self.ack:
+                self.ack()
+            return
+        if pid == 0xd2:
+            if self.ack:
+                self.ack()
+            self.ack = None
+            return
+        self.ack = None
+        if pid in (0x2d, 0x69, 0xe1):
+            self.token = None
+            if len(data) != 4 or remainder(raw[16:], 5, 5) != 12:
+                if self.fault == "bad_crc5":
+                    self.send(0xd2)
+                return
+            address = data[2] & 127
+            ep = (data[2] >> 7) + 2*(data[3] & 7)
+            if address != self.address:
+                if self.fault == "address" and address == 0 or self.fault == "other" and address:
+                    self.send(0x5a)
+                return
+            if ep:
+                if ep == 3 and self.config and pid == 0x69:
+                    self.interrupt()
+                elif self.fault == "other_ep":
+                    self.send(0x5a)
+                return
+            if pid == 0x69:
+                self.control_in()
+            else:
+                self.token = pid
+        elif pid in (0xc3, 0x4b):
+            token, self.token = self.token, None
+            if remainder(raw[16:], 16, 0x8005) != 0x800d:
+                if self.fault == "bad_crc16":
+                    self.send(0xd2)
+                return
+            if token == 0x2d:
+                # Samples the first SYNC cell only 10 ns before its nominal end.
+                if self.fault == "clock" and not self.s.wave.at("dp", self.start+round(self.period)-10000):
+                    return
+                self.setup(data[2:-2])
+                self.send(0x5a if self.fault == "setup" else 0xd2)
+            elif token == 0xe1:
+                self.send(0xd2)
+
+    def setup(self, raw):
+        bm, req, val, hi, index, _, length, top = raw
+        f = self.fault
+        hid = bytes([9, 33, 17, 1, 0, 1, 34, len(self.layout), 0])
+        cfg = (bytes.fromhex("09 02 22 00 01 07 00 80 32 09 04 00 00 01 03 01 02 00")
+               + hid + bytes([7, 5, 0x83, 3, 8, 0, 10]))
+        if f == "configuration":
+            cfg = cfg[:14]+b"\x08"+cfg[15:]
+        if f == "endpoint":
+            cfg = cfg[:-1]+b"\x09"
+        d = self.device
+        if f == "device":
+            d = d[:8]+b"\x08"+d[9:]
+        if f == "serial":
+            d = d[:16]+b"\x01\x01"
+        layout = self.layout.replace(b"\x09\x30", b"\x09\x32") if f == "layout" else self.layout
+        self.request = bm, req, val, hi
+        answer = {
+            (0x80, 6, 1): d, (0x80, 6, 2): cfg,
+            (0x81, 6, 33): hid if f != "hid" else hid[:-2]+b"\x09\0",
+            (0x81, 6, 34): layout,
+            (0x80, 8, 0): bytes([self.config]),
+            (0x80, 0, 0): b"\0\0", (0x81, 0, 0): b"\0\0",
+            (0x82, 0, 0): bytes([self.halted, 0]),
+            (0x81, 10, 0): bytes([int(f == "standard")]),
+            (0xa1, 3, 0): bytes([1 if f == "protocol" else self.protocol]),
+            (0xa1, 1, 1): bytes([self.s.read("button") if f != "get_report" else 0, 0, 0]),
+            (0xa1, 2, 0): bytes([0 if f == "idle" else self.idle]),
+        }.get((bm, req, hi))
+        if (bm, req) in ((0, 5), (0, 9), (1, 11), (2, 3), (2, 1), (0x21, 11), (0x21, 10)):
+            answer = b""
+        if f == "optional" and (bm, req) in ((1, 11), (2, 3), (0x21, 10), (0xa1, 2)):
+            answer = None
+        if f == "stall" and req == 127:
+            answer = b""
+        self.answer = None if answer is None else answer[:length+top*256]
+        self.dtype = 0x4b
+        self.busy = f == "busy"
+
+    def control_in(self):
+        if self.busy or self.fault == "stuck_control" and self.request[:2] == (0, 5):
+            self.busy = False
+            self.send(0x5a)
+        elif self.answer is None:
+            self.send(0x1e)
+            if self.fault == "stall_once":
+                self.answer = b""
+        else:
+            self.send(0xc3 if self.fault == "control" else self.dtype, self.answer[:8])
+            self.ack = self.commit
+            if self.fault == "ep0_retry":
+                self.commit()
+
+    def commit(self):
+        bm, req, value, hi = self.request
+        if (bm, req) == (0, 5):
+            self.address = value
+        elif (bm, req) == (0, 9):
+            self.config = value
+            self.toggle = 0xc3
+        elif (bm, req) == (0x21, 11):
+            self.protocol = value
+        elif (bm, req) == (0x21, 10):
+            self.idle = hi
+        elif bm == 2:
+            self.halted = req == 3
+            if self.fault != "clear_toggle":
+                self.toggle = 0xc3
+        self.answer = self.answer[8:]
+        self.dtype ^= 0x88
+
+    def interrupt(self):
+        if self.halted:
+            self.send(0x1e)
+            return
+        read = self.s.read
+        x = 4*(read("right")-read("left"))
+        y = 4*(read("down")-read("up"))
+        button = read("button")
+        if self.pending is None or self.fault == "retry":
+            if not x and not y and button == self.last_button and self.fault != "nak":
+                self.send(0x5a)
+                return
+            if self.fault == "mouse":
+                x = -x
+            if self.fault == "button":
+                button ^= 1
+            self.pending = bytes((button, x & 255, y & 255))
+        self.send(self.toggle, self.pending)
+        self.ack = self.received
+
+    def received(self):
+        self.last_button = self.pending[0]
+        self.pending = None
+        if self.fault != "toggle":
+            self.toggle ^= 0x88
+
+    def pair(self, plus, minus):
+        self.s.drive("dut", "dp", plus)
+        self.s.drive("dut", "dm", minus)
+        self.tx = plus != Z
+
+    def send(self, pid, data=None):
+        f = self.fault
+        if f == "mute":
+            return
+        if f == "pid":
+            pid ^= 128
+        body = [int(b) for v in bytes([pid])+(data or b"") for b in f"{v:08b}"[::-1]]
+        if data is not None:
+            check = remainder(body[8:], 16, 0x8005) ^ 65535 ^ int(f == "crc")
+            body.extend(map(int, f"{check:016b}"))
+        stream = [0]*7+[1]
+        if f == "sync":
+            stream[3] = 1
+        for bit in body:
+            stream.append(bit)
+            if stream[-6:] == [1]*6:
+                stream.append(int(f == "stuff"))
+        if f == "nrzi":
+            stream.append(0)
+        bit_time = {"rate": 690*NS, "fast_ok": SECOND/1_522_500,
+                    "slow_ok": SECOND/1_477_500}.get(f, self.period)
+        gap = {"early": 1.5, "late": 8, "minimum": 2, "maximum": 7.49}.get(f, 4)
+        delay = round(bit_time*gap)
+        line = 0
+        for i, bit in enumerate(stream):
+            line ^= 1-bit
+            at = delay+round(i*bit_time)
+            if f == "jitter" and i == 1:
+                at += 110*NS
+            if f == "paired":
+                at += min(i, 2)*80*NS
+            if i == 2 and f in ("skew", "se1", "skew_ok"):
+                v = int(f == "se1")
+                self.s.after(at, self.pair, v, v)
+                at += (20 if f == "skew_ok" else 300)*NS
+            self.s.after(at, self.pair, line, 1-line)
+        eop = delay+round(len(stream)*bit_time)
+        width = {"eop": 1100, "long_eop": 1510, "eop_min": 1250, "eop_max": 1500}.get(f)
+        end = eop+(width*NS if width else round(2*bit_time))
+        self.s.after(eop, self.pair, 0, 0)
+        self.s.after(end, self.pair, 0, 1)
+        self.s.after(end+round(bit_time*(2 if f == "release" else 1)), self.pair, Z, Z)
+
+
+def usb_capture(c, fault=""):
+    board = usb.bus(c)
+    host = usb.peer(board, c)
+    BootMouse(board, fault)
+    return board.run(), host.report
+
+
+
+# Each injected fault has to fail its own rule on the recorded pins.
+USB_FAULTS = {
+    "enumeration": {
+        "attach": "early_attach drop_pull absent", "quiet": "chatter", "reset": "reset", "keep": "keep",
+        "skew": "skew", "se1": "se1", "rate": "rate", "jitter": "jitter paired",
+        "eop": "eop long_eop", "release": "release", "early": "early", "late": "late mute",
+        "sync": "sync", "nrzi": "nrzi", "stuff": "stuff", "pid": "pid", "crc": "crc",
+        "setup": "setup", "control": "control stuck_control", "address": "address",
+        "device": "device serial", "configuration": "configuration", "endpoint": "endpoint",
+        "hid": "hid", "layout": "layout", "standard": "standard", "stall": "stall",
+    },
+    "hid": {"protocol": "protocol", "get_report": "get_report", "idle": "idle", "stall": "stall stall_once"},
+    "mouse": {"mouse": "mouse button", "nak": "nak", "toggle": "toggle clear_toggle",
+              "retry": "retry corrupt_ack"},
+    "errors": {"other": "other other_ep", "bad_crc5": "bad_crc5", "bad_crc16": "bad_crc16",
+               "bad_pid": "bad_pid", "bad_stuff": "bad_stuff token_stuff", "short": "short", "retry": "ep0_retry"},
+    "fast": {"clock": "clock"},
+    "slow": {"clock": "clock"},
+}
+
+
+class USBTest(unittest.TestCase):
+    def good(self, c, variant=""):
+        w, live = usb_capture(c, variant)
+        self.assertFalse(live.failures(), (c.name, variant, live.failures()))
+        report = usb.check(w, c)
+        self.assertFalse(report.failures(), (c.name, variant, report.failures()))
+        worst = {"minimum": 1333333, "maximum": 4993333, "fast_ok": 2627258, "slow_ok": 2707276}
+        self.assertEqual(report.worst_ps, worst.get(variant, 2666667))
+        self.assertFalse(exercised(usb, c) - {k for k, v in report.items() if v.status == "PASS"})
+        return w
+
+    def test_scenes(self):
+        cases = list(usb.scenes())
+        self.assertEqual(set(USB_FAULTS), {c.kind for c in cases})
+        self.assertEqual(set(usb.IDS), set.union(*(usb.exercised(c) for c in cases)))
+        for c in cases:
+            with self.subTest(scene=c.name):
+                self.good(c)
+
+    def test_defects_at_the_pins(self):
+        detected = set()
+        for c in usb.scenes():
+            for rule, faults in USB_FAULTS[c.kind].items():
+                for fault in faults.split():
+                    with self.subTest(scene=c.name, rule=rule, fault=fault):
+                        w, _ = usb_capture(c, fault)
+                        bad = usb.check(w, c).failures()
+                        self.assertIn(rule, bad, bad)
+                        self.assertTrue(bad[rule].reason)
+                        self.assertIsInstance(bad[rule].time, int)
+                        detected.add(rule)
+        self.assertEqual(detected, set(usb.RULES))
+
+    def test_legal_timing_and_optional_requests(self):
+        for variant in ("optional", "busy", "minimum", "maximum", "eop_min", "eop_max",
+                        "skew_ok", "clock", "fast_ok", "slow_ok"):
+            with self.subTest(variant=variant):
+                self.good(usb.Config(), variant)
+        self.good(usb.Config("usb.hid"), "optional")
+
+    def test_empty_truncated_and_edited_trace(self):
+        c = usb.Config()
+        self.assertFalse(any(v.count for v in usb.check(Wave(), c).values()))
+        w, _ = usb_capture(c)
+        end = w.end
+        w.end = 110*usb.MS
+        self.assertIn("control", usb.check(w, c).failures())
+        w.end = end
+        w.events("dp").pop()
+        self.assertIn("quiet", usb.check(w, c).failures())
+
+    def test_known_crc_and_wire_order(self):
+        self.assertEqual(usb.token(usb.SETUP, 0), b"\x2d\x00\x10")
+        self.assertEqual(usb.data_packet(usb.DATA0, b"123456789")[-2:], b"\xc8\xb4")
+        self.assertEqual(usb.data_packet(usb.DATA1, b""), b"\x4b\0\0")
+        levels = list(usb.encoded(bytes([usb.ACK])))
+        self.assertEqual("".join("K" if p == (1, 0) else "J" for p in levels),
+                         "KJKJKJKKJJKJJKKK")
+        # Last one of SYNC counts, even when stuffing is due at the end.
+        self.assertEqual(len(list(usb.encoded(b"\x1f"))), 17)
+        self.assertEqual(len(list(usb.encoded(b"\xfc"))), 17)
+
+    def test_report_semantics_not_byte_template(self):
+        layout = BootMouse.layout
+        self.assertTrue(usb.mouse_layout(layout.replace(b"\x19\x01\x29\x03",
+                                                        b"\x09\x01\x09\x02\x09\x03")))
+        self.assertTrue(usb.mouse_layout(layout.replace(b"\x09\x30\x09\x31",
+                                                        b"\x19\x30\x29\x31")))
+        for d in (layout[:-1], layout[:-2]+b"\x05", b"\xb4"+layout,
+                  layout.replace(b"\x81\x06", b"\x81\x02"),
+                  layout.replace(b"\x15\x81", b"\x15\x00"),
+                  layout.replace(b"\x75\x08", b"\x75\x10")):
+            self.assertFalse(usb.mouse_layout(d))

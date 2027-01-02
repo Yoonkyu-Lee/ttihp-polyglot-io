@@ -1,6 +1,6 @@
 """Run assembled firmware against the existing pin oracles (integer ps).
 
-The scene starts at now=2000. The peer applies Config.phase once. Only
+The scene starts at now=2000 (USB observes boot from clock 0). The peer applies Config.phase once. Only
 the first synchronizer flop's optional late capture is injected here.
 """
 
@@ -18,6 +18,7 @@ import sys
 import check_i2c as i2c
 import check_spi as spi
 import check_uart as uart
+import check_usb as usb
 from check_test import exercised
 from model import Model
 from pins import LIMIT, NS, OPTIONAL, RECOMMENDED, REQUIRED, SECOND, Report, Sim, Z
@@ -30,10 +31,12 @@ READY = 2000
 SETUP = 1 * NS
 SILICON = {f"I-{i}" for i in range(34, 42)}
 SILICON_LABEL = "실리콘에서만 잴 수 있음"
-MODULE = {m.Config: m for m in (uart, spi, i2c)}
+MODULE = {m.Config: m for m in (uart, spi, i2c, usb)}
 
 # ISA indices, including the drive contribution on bidirectional inputs.
 PINS = {
+    "usb_device": {"dp": 8, "dm": 9, "pull": 10,
+                   "right": 2, "left": 3, "down": 4, "up": 5, "button": 6},
     "uart": {"rx": 2, "tx": 16, "err": 17, "brk": 18},
     "spi_target": {"cs": 3, "sck": 4, "mosi": 5, "miso": 8},
     "spi_controller": {"go": 13, "cs": 19, "sck": 20, "mosi": 21, "miso": 6},
@@ -43,6 +46,8 @@ PINS = {
 
 
 def settings(mod, c):
+    if mod is usb:
+        return "usb_device", {}
     if mod is uart:
         return "uart", dict(BAUD=c.baud, PARITY="NEO".index(c.parity), STOP=c.stop)
     if mod is spi:
@@ -90,7 +95,10 @@ def ceiling(ps):
 def phases(mod, c):
     """Keep the original 16-point grid and straddle all four thread slots."""
     offsets = {i * 4 * SECOND // (16 * HZ) for i in range(16)}
-    if mod is uart:
+    if mod is usb:
+        # Reset start is relative to attach. Attach crosses the output pad.
+        event = 100 * usb.MS + PAD
+    elif mod is uart:
         event = 2 * c.rx_period
     elif mod is spi:
         event = c.period * (3 if c.role == "target" else 1)
@@ -114,6 +122,8 @@ def trials(mod, c, quick):
 
 
 def idle(mod, c):
+    if mod is usb:
+        return {}
     if mod is uart:
         return {"rx": 1}
     if mod is spi and c.role == "target":
@@ -135,7 +145,7 @@ class Board:
     def __init__(self, mod, c, model, trace=None):
         self.model = model
         self.step = trace.step if trace else model.step
-        self.sim = i2c.bus(c) if mod is i2c else Sim(c.seed)
+        self.sim = mod.bus(c) if mod in (i2c, usb) else Sim(c.seed)
         self.rng = Random(c.seed)
         self.captures = {}
         self.mapping = PINS[settings(mod, c)[0]]
@@ -173,11 +183,16 @@ class Board:
     def run(self, end):
         # Batch only between board events. Every chip clock still executes.
         s, step = self.sim, self.step
-        n, stop = 0, ceiling(end)
+        n, stop = 0, ceiling(end) if end is not None else float("inf")
         outputs = self.outputs
         while n < stop:
             if s.queue and s.next_time <= tick(n):
                 s.run(tick(n))
+                if getattr(s, "finished", False):
+                    self.outputs = outputs
+                    return s.wave
+            if end is None and not s.queue:
+                raise RuntimeError("adaptive peer stalled")
             limit = min(stop, ceiling(s.next_time)) if s.queue else stop
             ui, uio = self.ui, self.uio
             while n < limit:
@@ -208,6 +223,11 @@ def horizon(mod, c):
 def capture(mod, c, program, data, trace=None):
     model = trace.model if trace else Model(program, data)
     boot = Board(mod, c, model, trace)
+    if mod is usb:
+        # Keep the power-up trace. The adaptive host terminates on completion
+        # or first error, including the USB attach and control timeouts.
+        mod.peer(boot.sim, c)
+        return boot.run(None)
     for pin, v in idle(mod, c).items():
         if pin not in boot.sim.pulls:
             boot.sim.drive("peer", pin, v)
@@ -217,8 +237,12 @@ def capture(mod, c, program, data, trace=None):
     return board.run(horizon(mod, c))
 
 
-def responses(mod, c, w):
+def responses(mod, c, w, report=None):
     worst = {}
+    if mod is usb:
+        if report is None:
+            report = mod.check(w, c)
+        return {"eop_to_sop": report.worst_ps} if getattr(report, "worst_ps", 0) else {}
 
     def record(label, start, end):
         if end >= start:
@@ -276,8 +300,9 @@ def responses(mod, c, w):
     return worst
 
 
-def judge(mod, c, wave):
-    report = mod.check(wave, c)
+def judge(mod, c, wave, report=None):
+    if report is None:
+        report = mod.check(wave, c)
     digital = exercised(mod, c) - SILICON
     missing = sorted(item for item in digital if not report[item].count)
     failures = report.failures()
@@ -318,8 +343,9 @@ def run_trial(c, program, data, rtl=None):
             trace = Trace(program, data)
         wave = capture(mod, c, program, data, trace)
         clocks = trace.compare(rtl, f"seed={c.seed} phase={c.phase} {c.name}", REGS) if rtl else 0
-        reasons, missing = judge(mod, c, wave)
-        return Trial(True, " / ".join(reasons), missing, responses(mod, c, wave), clocks)
+        report = mod.check(wave, c)
+        reasons, missing = judge(mod, c, wave, report)
+        return Trial(True, " / ".join(reasons), missing, responses(mod, c, wave, report), clocks)
     except (Exception, SystemExit) as exc:
         kind = ""
         if trace is not None:
@@ -409,7 +435,8 @@ def quick_scene(c, variant, rtl):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("prefix", nargs="*")
-    parser.add_argument("--grade", choices=(REQUIRED, RECOMMENDED, LIMIT, OPTIONAL))
+    parser.add_argument("--grade", choices=(REQUIRED, RECOMMENDED, LIMIT, OPTIONAL, "usb"),
+                        help="USB is opt-in with --grade usb (use --quick for one trial)")
     parser.add_argument("--json", action="store_true")
     parser.add_argument("--variant", choices=("port",), help="prefer the role's _port.s when present")
     parser.add_argument("--rtl", action="store_true", help="also replay every sampled clock in Icarus")
@@ -422,7 +449,9 @@ def main(argv=None):
     if args.jobs is not None and args.jobs < 1:
         parser.error("--jobs must be positive")
     jobs = args.jobs or (1 if args.quick and not args.rtl else min(os.cpu_count() or 1, 12))
-    required = set(Path(__file__).with_name("required.txt").read_text(encoding="utf8").splitlines())
+    use_usb = args.grade == "usb"
+    required = set() if use_usb else set(
+        Path(__file__).with_name("required.txt").read_text(encoding="utf8").splitlines())
     rows = []
     if not args.json:
         print("한 위상" if args.quick else "위상 훑기", flush=True)
@@ -434,12 +463,15 @@ def main(argv=None):
             rtl = compile_rtl(work, snapshot(work, args.rtl_rev), REGS)
         pool = stack.enter_context(ProcessPoolExecutor(jobs)) if jobs > 1 else None
         selected = []
-        for mod, c in scenes():
+        candidates = ((usb, c) for c in usb.scenes()) if use_usb else scenes()
+        for mod, c in candidates:
             if c.grade == REQUIRED:
                 required.add(c.name)
             if args.grade and c.grade != args.grade or args.prefix and not c.name.startswith(tuple(args.prefix)):
                 continue
             selected.append(c)
+            if use_usb:
+                required.add(c.name)
         if pool and args.quick:
             # A one-element map per scene would leave all other workers idle.
             results = pool.map(quick_scene, selected, repeat(args.variant), repeat(rtl))
