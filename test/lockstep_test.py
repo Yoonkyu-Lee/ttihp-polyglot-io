@@ -8,12 +8,13 @@ from unittest.mock import patch
 
 import firmware
 import mutations
-from lockstep import (Mismatch, ReplayTimeout, Trace, cases, check_words, compile_rtl, project,
+from lockstep import (Mismatch, PinViolation, ReplayTimeout, Trace, cases, check_words, compile_rtl, project,
                       reference, replay_timeout, retired_by_thread, scratch)
 from port_stimulus import (config_timing, gated, guards, long_periods, port_races,
                            port_restart, priorities, rx_config, words)
 from stimulus import (BOUNDARIES, COND, CORE, IDLE, PORT, controls, core, directed, filters,
-                      interleaved, loader_boundaries, mixed, page_paths, pin_conditions, resize_filter,
+                      interleaved, loader_boundaries, mixed, open_drain_cases, page_paths, pin_conditions,
+                      reset_loads, reset_pins, resize_filter,
                       straight, wait)
 
 
@@ -27,6 +28,48 @@ def pad(trace, n, pin):
 
 
 class StimulusTest(unittest.TestCase):
+    def test_all_od_writers_hold_zero_across_both_direction_changes(self):
+        for c in open_drain_cases():
+            trace = reference(c)
+            source = c.name[3:]
+            first = 19 if source in ("out", "wait") else 28
+            spacing = 1 if source == "shift" else 4
+            for k in range(8):
+                bit = 1 << k
+                for event in ("first", "sink", "release"):
+                    self.assertTrue(trace.model.hits[f"od.{source}.{k}.{event}"])
+                if k >= 4:
+                    continue
+                at = 9+first+k
+                self.assertEqual(pad(trace, first+k-1, k+8), 1)
+                self.assertFalse(trace.od_masks[at-1] & bit)
+                self.assertEqual([pad(trace, first+k+j*spacing, k+8) for j in range(3)], [2, 0, 2])
+                self.assertTrue(all(m & bit for m in trace.od_masks[at:]))
+                for i in range(at+1, at+2*spacing+1):
+                    out = trace.records[6*i+5] | trace.records[6*(i-1)+5]
+                    oe = trace.records[6*i+4] | trace.records[6*(i-1)+4]
+                    self.assertFalse(out & oe & bit)
+
+    def test_reset_straddles_the_last_strobe_without_a_hold_violation(self):
+        for c in reset_loads():
+            before = c.name.endswith("_1")
+            program = "program" in c.name
+            edge = len(c.prelude)-3-int(before)
+            self.assertEqual([u & 3 for u, _, _ in c.prelude[edge-1:edge+3]], [1, 3, 3, 3])
+            self.assertEqual([v for _, _, v in c.prelude[edge-1:edge+3]], [True, before, False, False])
+            trace = reference(c)
+            self.assertTrue(trace.check_program)
+            self.assertEqual(trace.model.program, [0x1005a55b if before and program else IDLE[0], *IDLE[1:]])
+            self.assertEqual(trace.model.data, [0xa55b if before and not program else 0x5aa4]+[0x5aa4]*1023)
+
+    def test_asynchronous_clamp_on_last_live_slot_does_not_mask_uo(self):
+        for c in reset_pins():
+            trace = reference(c)
+            self.assertEqual(trace.stopped, c.name == "reset_stopped")
+            # Records 27,28,29 correspond to clocks 18,19 and first reset.
+            self.assertEqual([trace.records[6*i+3] for i in (27, 28, 29)], [0x5a, 0xa5, 255])
+            self.assertEqual([trace.records[6*i+4] for i in (27, 28, 29)], [255, 0, 0])
+
     def test_all_page_pairs_and_full_link_are_observable_in_memory(self):
         hits = Counter()
         for case in page_paths():
@@ -116,7 +159,7 @@ class StimulusTest(unittest.TestCase):
         self.assertNotIn(case.program[0] & 65535, case.data)
         self.assertNotEqual(trace.model.data[0], case.data[0])
         cycles = len(trace.records)//6
-        with (patch("lockstep.invoke", return_value=f"COMPLETE {cycles} {cycles-6}"),
+        with (patch("lockstep.invoke", return_value=f"COMPLETE {cycles} {cycles}"),
               patch("lockstep.check_words") as check):
             trace.compare("fixture", "serial")
         checks = {call.args[0].name: call.args[1] for call in check.call_args_list}
@@ -375,7 +418,7 @@ class StimulusTest(unittest.TestCase):
 class TransportTest(unittest.TestCase):
     # Inert wires and memories, not a DUT implementation. The fixture lets
     # the reader and comparator run even before a circuit is available.
-    def fixture(self, work, assignment):
+    def fixture(self, work, assignment, out="8'bxxxxxxxx"):
         top, names = project()
         for name in names:
             path = work / name
@@ -394,7 +437,7 @@ module {top}(input clk, rst_n, ena, input [7:0] ui_in, uio_in,
     fixture_macro dmem();
     reg [15:0] regs [0:31];
     assign uo_out = 255;
-    assign uio_out = 8'bxxxxxxxx;
+    assign uio_out = {out};
     {assignment}
 endmodule
 """)
@@ -406,7 +449,7 @@ endmodule
             trace.step(ui, 0)
         with scratch() as work:
             image = self.fixture(work, "assign uio_oe = 0;")
-            self.assertEqual(trace.compare(image, "idle", "regs"), 9)
+            self.assertEqual(trace.compare(image, "idle", "regs"), 15)
             image = self.fixture(work, "assign uio_oe = (ui_in == 55) ? 8'bx : 0;")
             with self.assertRaisesRegex(Mismatch, "clock=3 .*t=0 pc=0 insn=80040000.*RTL"):
                 trace.compare(image, "bad")
@@ -414,6 +457,39 @@ endmodule
             trace.records[12*6+4] = 1
             with self.assertRaisesRegex(Mismatch, "RTL .*out=xxxxxxxx"):
                 trace.compare(image, "drive")
+
+    def test_old_and_new_od_levels_are_checked_even_when_released(self):
+        program = IDLE.copy()
+        program[:4] = [0xa0840101, wait(4), wait(3), wait(4)]
+        trace = Trace(program, [0]*1024)
+        for n in range(24):
+            # Fixture represents the pins at the beginning of clock n.
+            trace.step(int(8 <= n < 12 or n >= 16), int(12 <= n < 16))
+        with scratch() as work:
+            for out in ("ui_in", "ui_in[0] ? 8'bx : 8'b0", "8'b0"):
+                image = self.fixture(work, "assign uio_oe = uio_in;", out)
+                if out == "8'b0":
+                    self.assertEqual(trace.compare(image, "OD"), 33)
+                else:
+                    with self.assertRaises(PinViolation) as failure:
+                        trace.compare(image, "OD")
+                    self.assertEqual(set(failure.exception.issues), {"od_level", "od_mix"})
+
+    def test_oe_before_clock_during_stop_and_on_reset_release(self):
+        trace = Trace(IDLE, [0]*1024)
+        trace.stopped = True
+        for n in range(32):
+            trace.step(0, 0, n < 8 or n >= 16)
+        with scratch() as work:
+            for rule, expr in (("powerup", "edge_count == 0 ? 8'bx : 0"),
+                               ("assertion", "edge_count == 17 && !rst_n && !clk"),
+                               ("held", "edge_count == 20 && !rst_n"),
+                               ("release", "edge_count == 25 && rst_n && !clk")):
+                image = self.fixture(work, f"""integer edge_count = 0;
+                    always @(posedge clk) edge_count <= edge_count + 1;
+                    assign uio_oe = {expr};""")
+                with self.assertRaisesRegex(PinViolation, rule):
+                    trace.compare(image, "OE")
 
     def test_final_memory_corruption(self):
         trace = Trace(IDLE, [42]*1024)

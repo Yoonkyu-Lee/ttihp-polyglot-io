@@ -1,5 +1,7 @@
 """Clock reference for docs/isa.md. step() returns outputs at the END of now.
 
+step() takes the synchronized reset. Use ResetSync for the external pin,
+including pins(rst_n) when no clock is running.
 Model(program, data) bypasses the loader. Inspect pc[t], regs[t][r], data[a],
 ports[t] and ports[t].flags after any step. In a 16-bit word bits 31:16
 mask unknown bits of 15:0. Unknown instruction slots are None.
@@ -14,6 +16,24 @@ RELEASE = 2
 
 class Undefined(ValueError):
     pass
+
+
+class ResetSync:
+    """Reset and loading. Only OE is clamped between sampling edges."""
+
+    def __init__(self, model):
+        self.model = model
+        self.sample = False
+        self.running = False
+
+    def pins(self, rst_n):
+        m = self.model
+        return m.uo, m.uio_out, m.uio_oe if rst_n and self.running else 0
+
+    def step(self, ui, uio, rst_n):
+        self.running, self.sample = self.sample, rst_n
+        self.model.step(ui, uio, self.running)
+        return self.pins(rst_n)
 
 
 def _bit(word, i):
@@ -207,6 +227,7 @@ class Model:
         self.owners = [None] * 32
         self._running = []
         self.uo, self.uio_out, self.uio_oe = 255, 0, 0
+        self.od_written = 0
         self.od = self.now = self.sync = self.level = self._pending = 0
         self.pins = 255 << 16
         self.loading = None
@@ -242,9 +263,17 @@ class Model:
         if i >= 16:
             if v != RELEASE:
                 self.uo = self.uo | mask if v else self.uo & ~mask
-        elif v == RELEASE or v and self.od & mask:
+        elif v == RELEASE:
+            self.od_written &= ~mask
             self.uio_oe &= ~mask
+        elif self.od & mask:
+            # Pins / Open drain. Only an actual write establishes this
+            # invariant. Neither a CFG nor a change of owner writes a pin.
+            self.od_written |= mask
+            self.uio_out &= ~mask
+            self.uio_oe = self.uio_oe & ~mask if v else self.uio_oe | mask
         else:
+            self.od_written &= ~mask
             self.uio_oe |= mask
             self.uio_out = self.uio_out | mask if v else self.uio_out & ~mask
 

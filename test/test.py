@@ -8,14 +8,16 @@ from itertools import chain
 import cocotb
 from cocotb.triggers import Timer
 
-from model import Model
-from stimulus import IDLE, ResetSync, mov, out, reset, serial
+from model import Model, ResetSync
+from stimulus import IDLE, mov, out, reset, serial
 
 
-def check(dut, expected, n):
+def check(dut, expected, n, rst_n):
     uo, out_bits, oe = expected
-    for port, value, mask in ((dut.uo_out, uo, 255), (dut.uio_oe, oe, 255),
-                              (dut.uio_out, out_bits, oe)):
+    # The just-applied pad reset overrides OE immediately. UO and the core
+    # still represent the execution clock that just ended.
+    for port, value, mask in ((dut.uo_out, uo, 255), (dut.uio_oe, oe, 255 if rst_n else 0),
+                              (dut.uio_out, out_bits, oe if rst_n else 0)):
         actual = str(port.value).lower()
         want = f"{value:08b}"
         for bit in range(8):
@@ -32,25 +34,44 @@ async def test_project(dut):
                 out(0, 2), 0x80040002]
     model = Model()
     sync = ResetSync(model)
-    run = ((n*37 & (127 if n < 4 else 255), n ^ 0xa5, True) for n in range(128))
+    # Stop after the drive in clock 115, before the release in clock 123.
+    run = ((n*37 & (127 if n < 4 else 255), n ^ 0xa5, True) for n in range(121))
     dut.ena.value = 1
     dut.clk.value = 0
     expected = None
     checked = 0
+    reset_errors = {}
+    def released(phase):
+        actual = str(dut.uio_oe.value)
+        if actual != "00000000":
+            reset_errors.setdefault(phase, (n, actual))
+
+    previous = None
+    interrupted = False
     release = [(0, 0, True)]
     clocks = chain(serial(code), reset(), release, run, reset(), release, [(0, 0, True)]*32)
     for n, (ui, uio, rst) in enumerate(clocks):
+        if previous and not rst and expected[2]:
+            assert str(dut.uio_oe.value) == "11111111"
+            interrupted = True
+            await Timer(50, unit="ns")
         dut.rst_n.value = int(rst)
         dut.ui_in.value = ui
         dut.uio_in.value = uio
         await Timer(8, unit="ns")
+        if not rst or not previous:
+            released("power" if not n else "assert" if previous else "release" if rst else "hold")
         dut.clk.value = 1
         await Timer(1, unit="ns")
-        if n >= 7:
-            check(dut, expected, n-1)
+        if not rst:
+            released("reset edge")
+        if n >= 2:
+            check(dut, expected, n-1, rst)
             checked += 1
         expected = sync.step(ui, uio, rst)
+        previous = rst
         await Timer(7, unit="ns")
         dut.clk.value = 0
-    assert checked > 98000 and model.program[:769] == code
+    assert interrupted and checked > 98000 and model.program[:769] == code
     dut._log.info("Compared %d clocks including serial bootstrap", checked)
+    assert not reset_errors, f"uio_oe during reset (first failure per phase): {reset_errors}"

@@ -2,7 +2,7 @@
 
 import unittest
 
-from model import Model, UNKNOWN, Undefined
+from model import Model, ResetSync, UNKNOWN, Undefined
 
 
 IDLE = [0x80040000 | i for i in range(1024)]
@@ -43,6 +43,48 @@ def wait(act=0, index=25, level=1, pin=8, cancel=None):
 
 
 class ResetTest(unittest.TestCase):
+    def test_raw_reset_releases_without_an_edge_but_last_live_clock_executes(self):
+        m = chip(0x1005005a, 0x6000ff00, 0x6000ff01, 0x100500a5, 0x6000ff01)
+        sync = ResetSync(m)
+        self.assertEqual(sync.pins(False)[2], 0)
+        for _ in range(8):
+            sync.step(0, 0, False)
+        self.assertEqual(sync.pins(True)[2], 0)
+        for _ in range(20):
+            sync.step(0, 0, True)
+        self.assertEqual(sync.pins(True), (0x5a, 0x5a, 255))
+        for _ in range(5):  # No edges while the clock is stopped.
+            self.assertEqual(sync.pins(False), (0x5a, 0x5a, 0))
+            self.assertEqual((m.now, m.pc[0], m.regs[0][0]), (19, 4, 0xa5))
+        self.assertEqual(sync.step(0, 0, False), (0xa5, 0x5a, 0))
+        self.assertEqual((m.now, m.pc[0]), (20, 5))
+        for _ in range(7):
+            self.assertEqual(sync.step(0, 0, False), (255, 0, 0))
+        self.assertEqual(sync.pins(True)[2], 0)
+        self.assertEqual(sync.step(0, 0, True)[2], 0)
+        self.assertEqual(m.now, 0)
+        self.assertEqual([sync.step(0, 0, True)[2] for _ in range(8)], [0]*7+[255])
+
+    def test_pending_store_and_last_serial_bit_at_first_logical_reset(self):
+        for before in (False, True):
+            with self.subTest(before=before):
+                m = chip(0x10050000, 0x1205beef, 0x4008001f)
+                m.data[31] = 0x1234
+                through(m, 10)
+                m.step(rst_n=before)
+                m.step(rst_n=False)
+                self.assertEqual(m.data[31], 0xbeef if before else 0x1234)
+                for address in (31, 1024+31):
+                    m.reset()
+                    m.loading = True
+                    m.load_address, m.load_bits, m.load_word = address, 31, 0x789abcde
+                    m.sync = 3
+                    m.step(3, 0, before)
+                    m.step(3, 0, False)
+                    self.assertEqual(m.program[31], 0xf13579bd if before else IDLE[31])
+                    self.assertEqual(m.data[31], 0x79bd if before and address > 1023 else
+                                     0xbeef if before else 0x1234)
+
     def test_no_rising_edge_when_strobe_spans_reset(self):
         m = Model()
         for _ in range(8):
@@ -276,8 +318,26 @@ class PinTest(unittest.TestCase):
         m = chip(wait(4), cfg(2, 0x0303), cfg(2, 0x0200), wait(4), wait(3))
         through(m, 11)
         self.assertEqual((m.od, m.uio_oe, m.uio_out), (1, 1, 1))
-        self.assertEqual(through(m, 15)[2], 0)
+        self.assertEqual(through(m, 15)[1:], (0, 0))
         self.assertEqual(through(m, 19)[1:], (0, 1))
+
+    def test_od_written_mask_needs_a_data_write_and_honors_ownership(self):
+        m = chip(0x100500ff, 0x6000ff00, cfg(2, 0xff55), 0x6000ff00, cfg(2, 0xff00),
+                 0x60000102, 0x60000400, cfg(6, 8 << 7), cfg(4, 0x8000),
+                 cfg(2, 0xff01), wait(4), sched(0, 1))
+        self.assertEqual(through(m, 11)[1:], (255, 255))
+        self.assertEqual(m.od_written, 0)
+        self.assertEqual(through(m, 15)[1:], (0xaa, 0xaa))
+        self.assertEqual(m.od_written, 0x55)
+        self.assertEqual(through(m, 19)[1:], (0xaa, 0xaa))
+        self.assertEqual(m.od_written, 0x55)
+        through(m, 27)
+        self.assertEqual(m.od_written, 0x50)
+        through(m, 43)
+        self.assertEqual(m.od_written, 0x50)
+        through(m, 48)
+        self.assertEqual(m.od_written, 0x51)
+        self.assertEqual((m.uio_oe, m.uio_out), (0xae, 0xae))
 
     def test_filter_exact_clocks_independent_groups(self):
         for f in range(4):

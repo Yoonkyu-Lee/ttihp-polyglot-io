@@ -7,7 +7,7 @@ from itertools import product
 from random import Random
 
 from events import PAIRS, observe, requests
-from model import Model
+from model import Model, ResetSync
 
 NOP = 0xf0000000
 IDLE = [0x80040000 | i for i in range(1024)]
@@ -71,18 +71,6 @@ def serial(words):
 def reset():
     for _ in range(8):
         yield 0, 0, False
-
-
-class ResetSync:
-    """ISA Reset and loading: FF1 samples now, logical reset changes next clock."""
-
-    def __init__(self, model):
-        self.model = model
-        self.sample = False
-
-    def step(self, ui, uio, rst_n):
-        previous, self.sample = self.sample, rst_n
-        return self.model.step(ui, uio, previous)
 
 
 def cfg(arg, value):
@@ -219,6 +207,53 @@ def reset_writes():
                 # The first low pad sample still executes. The next clock is reset.
                 yield Case(f"rst_{op}_{t}_{delta}", program, [0x81+t]*1024, [(1, 0)]*22,
                            prelude=((0, 0, True),)*(write+delta-1))
+
+
+def reset_loads():
+    """The synchronized 32nd strobe lands just before or in logical reset."""
+    for bank, prior in product(("program", "data"), (True, False)):
+        prefix = [] if bank == "program" else IDLE
+        # Keep UI0=1 from one sample before the rise through two after it.
+        # The pad rise coincides with the first low reset sample for slot 0.
+        stream = list(serial([*prefix, 0x1005a55b]))[:-8]
+        prelude = [(0, 0, True)]*6 + stream + [(3, 0, True)]*prior + [(3, 0, False)]*3
+        yield Case(f"rst_load_{bank}_{int(prior)}", IDLE.copy(), [0x5aa4]*1024,
+                   [(0, 0)]*20, prelude=tuple(prelude))
+
+
+def reset_pins():
+    # All eight enables are high at assertion. UO changes on the last live
+    # clock before reset, so an asynchronous reset of the core is observable.
+    program = IDLE.copy()
+    program[:5] = [mov(0, 0x5a), out(0, 0), out(0), mov(0, 0xa5), out(0)]
+    for mode in ("between", "stopped"):
+        yield Case("reset_"+mode, program, [0]*1024, [(0, 0)]*28,
+                   prelude=((0, 0, True),)*19)
+
+
+def open_drain_cases(no_ports=False):
+    """Start high in push-pull. Only the first OD write may change that pin."""
+    for source in (("out", "wait") if no_ports else ("out", "wait", "shift", "sched")):
+        program = IDLE.copy()
+        for t in range(4):
+            code = [mov(0, 255), mov(1, 0)]
+            for k in (t, t+4):
+                pin, bit = 8+k, 1 << k
+                code += [wait(4, pin), cfg(2, bit*257)]
+                if source == "out":
+                    code += [out(r, 0, bit) for r in (0, 1, 0)]
+                elif source == "wait":
+                    code += [wait(a, pin) for a in (4, 3, 4, 3, 7)]
+                else:
+                    code += [cfg(6, pin << 7), cfg(4, 0x8000)]
+                    if source == "shift":
+                        code += [put(3, 5), NOP]
+                    else:
+                        code += [sched(0, v) for v in (1, 0, 1)]
+                    code.append(cfg(4, 0))
+                code += [cfg(2, bit << 8), NOP]
+            program[256*t:256*t+len(code)] = code
+        yield Case("od_"+source, program, [0]*1024, [(0, 0)]*108)
 
 
 def wait_edges(seed):
@@ -451,6 +486,12 @@ def required_boundaries():
 
 
 BOUNDARIES = required_boundaries()
+BOUNDARIES.update(f"reset.load.{bank}.{when}" for bank in ("program", "data")
+                  for when in ("before", "during"))
+BOUNDARIES.update(f"reset.store.before.{t}" for t in range(4))
+for bins, sources in ((BOUNDARIES, ("out", "wait")), (PORT, ("shift", "sched"))):
+    bins.update(f"od.{source}.{k}.{edge}" for source, k, edge in product(
+        sources, range(8), ("first", "sink", "release")))
 BOUNDARIES.update(f"reset.{op}.{t}" for t in range(4) for op in ("LD", "MOV", "ST"))
 BOUNDARIES.update(f"loader.{mode}.{edge}.{slot}"
                   for mode, edge, slot in product((0, 1), ("rise", "fall"), STROBE_SLOTS))
@@ -1086,6 +1127,18 @@ class Observed(Model):
                 self._driven[i] = v
             if i < 16 and v == 1 and self.od >> (i-8) & 1:
                 self.hits["open_drain"] += 1
+            if i < 16 and v in (0, 1) and self.od >> (i-8) & 1:
+                k = i-8
+                if owner is None:
+                    source = "out" if self._issue[1] >> 28 == 6 else "wait"
+                else:
+                    source = "sched" if self._due_drive == (self.record, id(owner)) else "shift"
+                if self.od_written >> k & 1:
+                    if (self.uio_oe >> k & 1) == v:
+                        edge = "release" if v else "sink"
+                        self.hits[f"od.{source}.{k}.{edge}"] += 1
+                elif v and self.uio_out & self.uio_oe & (1 << k):
+                    self.hits[f"od.{source}.{k}.first"] += 1
         super()._drive(i, v, owner)
 
     def _execute(self, t, w):
@@ -1197,6 +1250,7 @@ class Observed(Model):
         return cmd
 
     def _advance(self, p, edges, reset):
+        self._due_drive = None
         # Retain PUT for one more clock, never through a wrap of now.
         if self.command and (self.now-self.command[0]) & 65535 > 1:
             self.command = None
@@ -1258,6 +1312,7 @@ class Observed(Model):
                 shift = event and p.active and p.left
                 due = p.scheduled and not (self.now - p.time) & 0x8000
                 if due:
+                    self._due_drive = self.record, id(p)
                     if reset & 2:
                         h["reset_due"] += 1
                         if (p.value == 2 and 8 <= p.output < 16 and self.owners[p.output] is p

@@ -23,7 +23,8 @@ from port_stimulus import (config_timing, cross, gate_history, gated, guards, in
                            top_period, turnaround, words)
 from stimulus import (BOUNDARIES, CORE, PORT, Observed, ResetSync, controls, core, deadlines,
                       directed, filters, flow, interleaved, links, masks, mixed, pin_conditions, ports,
-                      count_loader_edges, loader_boundaries, loader_edges, page_paths, reset, reset_writes,
+                      count_loader_edges, loader_boundaries, loader_edges, open_drain_cases, page_paths,
+                      reset, reset_loads, reset_pins, reset_writes,
                       resize_filter, serial, straight, wait_edges)
 
 TEST = Path(__file__).resolve().parent
@@ -34,6 +35,14 @@ REGS = "core.rf"
 
 class Mismatch(AssertionError):
     pass
+
+
+class PinViolation(Mismatch):
+    """Independent checks that do not stop subsequent pin and SRAM comparison."""
+
+    def __init__(self, context, issues):
+        self.issues = issues
+        super().__init__(context + " " + " / ".join(issues.values()))
 
 
 class ReplayTimeout(TimeoutError):
@@ -145,6 +154,8 @@ class Trace:
         self.program, self.data, self.load = program, data, load
         self.check_program = load
         self.records = bytearray()
+        self.od_masks = bytearray()
+        self.stopped = False
         cls = Observed if observe else Model
         self.model = cls([], []) if load else cls(program, data)
         self.sync = ResetSync(self.model)
@@ -175,8 +186,19 @@ class Trace:
         self.step(0, 0, True)
 
     def step(self, ui, uio, rst=True):
+        m = self.model
+        if not rst and isinstance(m, Observed):
+            if m.loading and m.load_bits == 31 and m.sync & 2 and not m.pins & 2:
+                bank = "program" if m.load_address < 1024 else "data"
+                when = "before" if self.sync.sample else "during"
+                m.hits[f"reset.load.{bank}.{when}"] += 1
+            if self.sync.sample and m.loading is False and not m._warmup:
+                t = (m.now-3) & 3
+                if m.program[m.pc[t]] >> 28 == 4:
+                    m.hits[f"reset.store.before.{t}"] += 1
         uo, out, oe = self.sync.step(ui, uio, rst)
         self.records.extend((rst, ui, uio, uo, oe, out & oe))
+        self.od_masks.append(m.od_written)
         return uo, out, oe
 
     def compare(self, image, context, regs=None, *, timeout=None):
@@ -184,6 +206,11 @@ class Trace:
         check_program = self.check_program or self.model.program != self.program
         with scratch() as work:
             args = ["vvp", "-n", str(image), f"+cycles={cycles}"]
+            if self.stopped:
+                args.append("+stopped")
+            if any(self.od_masks):
+                args.append("+od_trace")
+                (work / "od.bin").write_bytes(self.od_masks)
             if self.load:
                 args.extend(("+serial", f"+before_wrap={self.before_wrap}", f"+after_wrap={self.after_wrap}"))
             else:
@@ -203,10 +230,7 @@ class Trace:
             if fail:
                 details = describe(self.records, int(fail[1]), self.program, self.data, self.load)
                 raise Mismatch(f"{context} {details} RTL {fail[2]}")
-            # Ignore only the initial power-up interval. Compare subsequent
-            # resets including the sampled edge and both pipeline stages.
-            checked = cycles + 1 - 7
-            if f"COMPLETE {cycles} {checked}" not in log.splitlines() or "ERROR:" in log:
+            if f"COMPLETE {cycles} {cycles}" not in log.splitlines() or "ERROR:" in log:
                 raise RuntimeError(f"{context} incomplete RTL run: {log[-500:]}")
             if self.load:
                 for stage, expected in (("before", self.initial), ("after", self.program)):
@@ -217,11 +241,15 @@ class Trace:
                 check_words(work / "result.prog", self.model.program, 32, context)
             if regs:
                 check_words(work / "result.regs", sum(self.model.regs, []), 16, context)
-        return checked
+            issues = {line.split()[1]: line for line in log.splitlines() if line.startswith("PIN ")}
+            if issues:
+                raise PinViolation(context, issues)
+        return cycles
 
 
 def reference(case):
     trace = Trace(case.program, case.data, case.serial, observe=True)
+    trace.stopped = case.name == "reset_stopped"
     if case.prelude:
         # Booting in run mode must not write SRAM even on a complete strobe train.
         trace.check_program = True
@@ -278,11 +306,15 @@ def cases(seeds, no_ports=False, include_serial=True):
         if not no_ports or case.name in ("filter", "threshold", "actions"):
             yield seeds[0], case
     if include_serial:
+        for case in reset_loads():
+            yield seeds[0], case
         for case in loader_boundaries():
             yield seeds[0], case
         yield seeds[0], loader_edges(seeds[0])
         yield seeds[0], core(seeds[0], load=True)
     for case in reset_writes():
+        yield seeds[0], case
+    for case in (*reset_pins(), *open_drain_cases(no_ports)):
         yield seeds[0], case
     if not no_ports:
         for case in (scheduled_bits(), scheduled_bits(True), open_rx(), *collisions()):
@@ -308,6 +340,9 @@ def main(argv=None):
     mixed_counts = []
     restarted = []
     failures = []
+    pin_issues = Counter()
+    pin_only = 0
+    power_only = 0
     with scratch() as work:
         image = compile_rtl(work, snapshot(work, args.rev), args.regs)
         for seed, case in cases(args.seed or range(1, 65), args.no_ports):
@@ -315,6 +350,15 @@ def main(argv=None):
             label = f"seed={seed} case={case.name}"
             try:
                 clocks = trace.compare(image, label, args.regs)
+            except PinViolation as error:
+                failures.append(label)
+                pin_only += 1
+                power_only += error.issues.keys() == {"powerup"}
+                for key, issue in error.issues.items():
+                    if not pin_issues[key] or case.name.startswith(("reset_", "od_")):
+                        print(f"FAIL {label} {issue}", flush=True)
+                    pin_issues[key] += 1
+                continue
             except Mismatch as error:
                 print(f"FAIL {error}", flush=True)
                 failures.append(label)
@@ -345,6 +389,8 @@ def main(argv=None):
     print(f"issued={hits['issued']} retired={hits['retired']} per_thread={retired_by_thread(hits)} "
           f"mixed_retired={sum(mixed_counts)} mixed_min_per_thread={min(mixed_counts, default=0)} "
           f"restart_min_per_thread={min(restarted, default=0)}")
+    if pin_only:
+        print(f"pin_only={pin_only} powerup_only={power_only} by_rule={dict(pin_issues)}")
     print(f"cases={count+len(failures)} passed={count} mismatches={len(failures)} "
           f"passed_clocks={total} registers={args.regs or 'not probed'} zero={missing}")
     return int(bool(missing or failures) or not count or not total)
