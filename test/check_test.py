@@ -783,6 +783,9 @@ class BootMouse:
         if level == (0, 0):
             self.low = s.now
         elif level == (0, 1) and self.low is not None:
+            if s.now-self.low <= 210*NS:  # USB 2.0 §7.1.4.1 TLST
+                self.low = None
+                return
             if s.now-self.low >= 2500*NS:
                 self.resets += 1
                 if self.fault != "reset" or self.resets == 1:
@@ -997,7 +1000,8 @@ class BootMouse:
             stream.append(0)
         bit_time = {"rate": 690*NS, "fast_ok": SECOND/1_522_500,
                     "slow_ok": SECOND/1_477_500}.get(f, self.period)
-        gap = {"early": 1.5, "late": 8, "minimum": 2, "maximum": 7.49}.get(f, 4)
+        gap = {"early": 1.5, "late": 8, "minimum": 2, "maximum": 7.49,
+               "deadline": 7.5, "just_in_time": 7.5-1/usb.BIT}.get(f, 4)
         delay = round(bit_time*gap)
         line = 0
         for i, bit in enumerate(stream):
@@ -1050,6 +1054,45 @@ USB_FAULTS = {
 
 
 class USBTest(unittest.TestCase):
+    def test_receiver_limits_on_host_wires_including_longest_stuffed_runs(self):
+        # USB 2.0 Table 7-10, Fig. 7-51. Recover the intervals from pin times,
+        # independently of the packet encoder and its edge placement.
+        for c in (c for c in usb.scenes() if c.ppm):
+            w, live = usb_capture(c)
+            self.assertFalse(live.failures())
+            times = sorted({t for p in usb.LINES for t, _ in w.events(p, "peer")})
+            edges, se0, gaps = [], None, set()
+            widths, extremes = set(), set()
+            end = None
+            for t in times:
+                pair = tuple(w.at(p, t, "peer") for p in usb.LINES)
+                if pair == usb.SE0:
+                    se0 = t if edges else None
+                    edges.clear()
+                elif pair == usb.J and se0 is not None:
+                    widths.add(t-se0)
+                    end, se0 = t, None
+                elif pair == usb.K or pair == usb.J and edges:
+                    if not edges and end is not None:
+                        gaps.add(t-end)
+                    for back, bound in ((1, 75*NS), (2, 45*NS)):
+                        if len(edges) < back:
+                            continue
+                        dt = t-edges[-back]
+                        n = round(dt*1_500_000/SECOND)
+                        self.assertTrue(back <= n <= 7*back)
+                        err = 3*dt-2_000_000*n
+                        self.assertLessEqual(abs(err), 3*bound)
+                        if n == 7*back and abs(err) >= 3*bound-3:
+                            extremes.add((back, err > 0))
+                    edges.append(t)
+            self.assertTrue({(1, c.ppm < 0), (2, c.ppm < 0)} <= extremes)
+            if c.ppm > 0:
+                self.assertEqual(widths, {670*NS})
+                self.assertIn(1332667, gaps)
+            else:
+                self.assertIn(5002501, gaps)
+
     def good(self, c, variant=""):
         w, live = usb_capture(c, variant)
         self.assertFalse(live.failures(), (c.name, variant, live.failures()))
@@ -1088,6 +1131,49 @@ class USBTest(unittest.TestCase):
             with self.subTest(variant=variant):
                 self.good(usb.Config(), variant)
         self.good(usb.Config("usb.hid"), "optional")
+
+    def test_captive_cable_response_deadline_is_exclusive(self):
+        c = usb.Config()
+        for variant, late in (("just_in_time", False), ("deadline", True)):
+            w, live = usb_capture(c, variant)
+            for report in (live, usb.check(w, c)):
+                self.assertEqual(set(report.failures()), {"late"} if late else set())
+
+    def test_transient_se0_keeps_the_same_differential_crossings(self):
+        c = next(c for c in usb.scenes() if c.kind == "fast")
+        plain = self.good(c)
+        skew = self.good(replace(c, transition_se0=210*NS))
+        self.assertEqual(plain.end, skew.end)
+        for pin in usb.LINES:
+            self.assertEqual(plain.events(pin, "dut"), skew.events(pin, "dut"))
+        times = {t for p in usb.LINES for t, _ in plain.events(p, "peer")}
+        def pair(w, t):
+            return tuple(w.at(p, t, "peer") for p in usb.LINES)
+        seen = 0
+        for t in times:
+            before, after = pair(plain, t-1), pair(plain, t)
+            if {before, after} == {usb.J, usb.K}:
+                self.assertEqual(pair(skew, t-105*NS-1), before)
+                self.assertEqual(pair(skew, t-105*NS), usb.SE0)
+                self.assertEqual(pair(skew, t+105*NS-1), usb.SE0)
+                self.assertEqual(pair(skew, t+105*NS), after)
+                seen += 1
+        self.assertGreater(seen, 100)
+
+    def test_hub_eop_delay_stops_at_the_six_bit_tail(self):
+        def duration(packet, delay):
+            c = usb.Config(eop_delay=delay)
+            s = usb.bus(c)
+            h = usb.Host(s, c)
+            s.start(h.send(packet))
+            return s.run().end
+
+        # 0 followed by five ones makes a six-cell run with no final stuff.
+        for last, extension in ((0xf8, 0), (0x78, 200*NS)):
+            packet = bytes([usb.DATA0, last])
+            self.assertEqual(duration(packet, 200*NS)-duration(packet, 0), extension)
+        with self.assertRaisesRegex(ValueError, "TLEOPD"):
+            duration(bytes([usb.ACK]), 201*NS)
 
     def test_empty_truncated_and_edited_trace(self):
         c = usb.Config()

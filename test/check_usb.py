@@ -60,7 +60,7 @@ RULES = {
     "bad_pid": "8.3.1, 8.7.1",
     "bad_stuff": "7.1.9.1, 8.7.1",
     "short": "8.4.1, 8.4.4, 8.7.1",
-    "clock": "7.1.11, 7.1.15.1, Table 7-10 TDJR1/2",
+    "clock": "7.1.11, 7.1.13.2.1, 7.1.15.1, Table 7-10 TDJR1/2 and TLEOPR, Fig. 7-51",
 }
 IDS = tuple(RULES)
 EXTRA = {
@@ -83,6 +83,8 @@ class Config:
     phase_span: int = 0
     ppm: int = 0
     jitter: int = 0
+    transition_se0: int = 0
+    eop_delay: int = 0
 
     @property
     def kind(self):
@@ -92,7 +94,7 @@ class Config:
 def scenes():
     for i, name in enumerate(EXTRA):
         ppm = {"fast": 500, "slow": -500}.get(name, 0)
-        yield Config("usb." + name, phase=10331*i, ppm=ppm, jitter=32*NS if ppm else 0)
+        yield Config("usb." + name, phase=10331*i, ppm=ppm, jitter=75*NS if ppm else 0)
 
 
 def exercised(c):
@@ -156,6 +158,32 @@ def encoded(packet, fault=""):
             ones = 0
 
 
+def host_edges(stream, bit, jitter):
+    """Crossings at the receiver. Include frequency error in both interval limits."""
+    indices = [i for i, level in enumerate(stream) if not i or level != stream[i-1]]
+    # Table 7-10 and Fig. 7-51. Aim a limiting interval at the longest
+    # run. The other extrema exercise both signs on the same packet.
+    shape = (0, 75, 45, 30, 0, 30, 45, 75)
+    longest = max(range(1, len(indices)), key=lambda j: indices[j]-indices[j-1])
+    offset = (1-longest) % len(shape)
+    sign = -1 if bit < BIT else 1
+    times = []
+    for j, i in enumerate(indices):
+        delta = shape[(offset+j) % len(shape)] - shape[offset]
+        at = round(i*bit + sign*jitter*delta/75)
+        # USB LS bit time is exactly 2,000,000/3 ps. Round both limits
+        # inward, even across stuffed bits and the longest paired spans.
+        lo, hi = 0, round((i+1)*BIT)
+        for back, bound in ((1, 75*NS), (2, 45*NS)):
+            if j >= back:
+                span = (i-indices[j-back])*2_000_000
+                lo = max(lo, times[j-back]+(span-3*bound+2)//3)
+                hi = min(hi, times[j-back]+(span+3*bound)//3)
+        at = min(hi, max(lo, at))
+        times.append(at)
+        yield i, at
+
+
 def le(data, i=0):
     return int.from_bytes(data[i:i+2], "little")
 
@@ -189,6 +217,10 @@ def decode(edges, end, need):
     lo = max(SECOND/1_522_500, period-error)
     hi = min(SECOND/1_477_500, period+error)
     need("rate", lo <= hi, f"bit period {period:.1f} ps", edges[0])
+    # At exactly 40 chip clocks per bit, quantization of individual
+    # crossings to ps must not turn the strict 7.5-bit limit into <=.
+    if all(abs(t-edges[0]-n*BIT) <= 1 for n, t in zip(indices, edges)):
+        hi = BIT
     need("sync", raw[:8] == [0]*7+[1], "expected KJKJKJKK", edges[0])
     plain, ones = [], 0
     for b in raw:
@@ -376,20 +408,31 @@ class Host:
             yield target-self.s.now
 
     def send(self, packet, fault=""):
-        # The hub-to-device link sees no PRE or SOF. Alternate edge displacement
-        # stays inside both TDJR budgets even over two seven-bit runs.
-        last, elapsed, sign = J, 0, 1
+        # The hub-to-device link sees no PRE or SOF.
+        elapsed = 0
         stream = list(encoded(packet, fault))
-        for i, level in enumerate(stream):
-            if level != last:
-                at = round(i*self.bit) + (sign*self.c.jitter if i else 0)
-                if at > elapsed:
-                    yield at-elapsed
-                self.drive(level)
-                elapsed, last, sign = at, level, -sign
-        yield round(len(stream)*self.bit)-elapsed
+        transient = self.c.transition_se0
+        if not 0 <= transient <= 210*NS:
+            raise ValueError("outside USB 2.0 §7.1.4.1 TLST")
+        for i, at in host_edges(stream, self.bit, self.c.jitter):
+            if at > elapsed:
+                yield at-elapsed-transient//2
+                if transient:
+                    # Experiment: model the two single-ended thresholds
+                    # symmetrically about an unchanged differential crossing.
+                    self.drive(SE0)
+                    yield transient
+            self.drive(stream[i])
+            elapsed = at + (transient-transient//2 if i else 0)
+        # §§7.1.9.1 and 7.1.14.1. A hub can delay the EOP by up to
+        # 200 ns. Do not extend a run already six cells long.
+        if not 0 <= self.c.eop_delay <= 200*NS:
+            raise ValueError("outside USB 2.0 Table 7-11 TLEOPD")
+        extra = self.c.eop_delay if len(stream)-i < 6 else 0
+        yield round(len(stream)*self.bit)-round(i*self.bit)-(elapsed-at)+extra
         self.drive(SE0)
-        yield round(2*self.bit)
+        # §7.1.13.2.1: after hub propagation a receiver must accept 670 ns.
+        yield 670*NS if self.c.kind == "fast" else round(2*self.bit)
         self.drive(J)
         self.end = self.s.now
         yield round(self.bit)
@@ -415,7 +458,9 @@ class Host:
         return pid, data
 
     def gap(self):
-        yield self.end + round(4*self.bit) - self.s.now
+        # §7.1.18.1, SE0-to-J to the following J-to-K at the host.
+        gap = {"fast": 2, "slow": 7.5}.get(self.c.kind, 4)
+        yield self.end + round(gap*self.bit) - self.s.now
 
     def transaction(self, pid, packet=None, ep=0, *, address=None, fault="", quiet=None):
         yield from self.wait(round(16*self.bit))
@@ -484,7 +529,9 @@ class Host:
         return result
 
     def descriptors(self, first):
-        d = yield from self.control(0x80, 6, 0x100, length=64, retry=self.c.kind == "errors")
+        # Two successive stuffed zeros put paired crossings fourteen bits apart.
+        length = 0xffff if self.c.jitter else 64
+        d = yield from self.control(0x80, 6, 0x100, length=length, retry=self.c.kind == "errors")
         self.need("device", len(d) == 18 and d[:8] == first and d[:2] == b"\x12\x01"
                   and d[4:8] == b"\0\0\0\x08" and d[8:12] == b"\x09\x12\x01\0"
                   and d[16] == 0 and d[17] and 0x100 <= le(d, 2) <= 0x2ff
