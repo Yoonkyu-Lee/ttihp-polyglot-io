@@ -2,7 +2,7 @@
 
 # Polyglot IO
 
-A reprogrammable protocol emulator on IHP 130nm (Tiny Tapeout, 8x4 tiles), for the [Jane Street protocol emulator ASIC competition](https://blog.janestreet.com/protocol-emulator-asic-competition/). Status: the RTL and the UART, SPI and I2C firmware pass their simulations. A local build places and routes the full design at 60 MHz without timing, DRC or LVS violations; the GitHub build and the official precheck have not run on it yet.
+A reprogrammable protocol emulator on IHP 130nm (Tiny Tapeout, 8x4 tiles), for the [Jane Street protocol emulator ASIC competition](https://blog.janestreet.com/protocol-emulator-asic-competition/). Status: the RTL and the UART, SPI and I2C firmware pass their simulations. The full design places and routes at 60 MHz without timing, DRC or LVS violations and passes the Tiny Tapeout precheck. Nothing has been measured on silicon.
 
 ```text
 info.yaml       Tiny Tapeout project settings and pinout
