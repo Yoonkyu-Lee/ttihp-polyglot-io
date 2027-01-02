@@ -3,7 +3,9 @@ import unittest
 from dataclasses import replace
 from pathlib import Path
 from random import Random
+from struct import pack
 
+import check_ethernet as eth
 import check_uart as uart
 import check_spi as spi
 import check_i2c as i2c
@@ -311,6 +313,8 @@ def capture(mod, c, wrong_edge=False, clock=None, reverse=False):
 
 
 def exercised(m, c):
+    if m is eth:
+        return eth.exercised(c)
     if m == usb:
         return usb.exercised(c)
     if m == uart:
@@ -728,6 +732,8 @@ def tearDownModule():
           f"{len(NAMES)*len(CLOCKS)*len(SEEDS)} clocked cases, {len(FAULTS)} defects")
     faults = sum(len(v.split()) for group in USB_FAULTS.values() for v in group.values())
     print(f"USB separately: {len(USB_FAULTS)} scenes, {len(usb.IDS)} rules, {faults} fault cases")
+    print(f"Ethernet separately: {len(list(eth.scenes()))} scenes, {len(eth.IDS)} rules, "
+          f"{len(ETH_FAULTS)} fault cases")
 
 
 
@@ -1208,3 +1214,220 @@ class USBTest(unittest.TestCase):
                   layout.replace(b"\x15\x81", b"\x15\x00"),
                   layout.replace(b"\x75\x08", b"\x75\x10")):
             self.assertFalse(usb.mouse_layout(d))
+
+
+# Independent transmitter. Use a polynomial shift register (wire order)
+# and modulo-65535 addition rather than the oracle's byte CRC and folds.
+def internet_sum(data):
+    total = sum(int.from_bytes(data[i:i+2].ljust(2, b"\0"), "big") for i in range(0, len(data), 2))
+    return 65535-total % 65535 if total else 65535
+
+
+def ethernet_bits(serial, fault="", length=7):
+    payload = bytes((i+serial) & 255 for i in range(length))
+    if fault == "repeat":
+        payload = b"unchanged"
+    elif fault == "empty":
+        payload = b""
+    elif fault == "long":
+        payload = bytes(1473)
+    src = b"\xc0\x00\x02\x0a" if fault != "ip_source" else b"\xe0\0\0\x01"
+    dst = {"unicast": b"\xc0\x00\x02\x02", "directed": b"\xc0\x00\x02\xff"}.get(fault, b"\xff"*4)
+    udp = pack("!HHHH", 0, 1234, 8+len(payload)+(fault == "udp_length"), 0)+payload
+    pseudo = src+dst+pack("!BBH", 0, 17, len(udp))
+    ck = internet_sum((b"" if fault == "no_pseudo" else pseudo)+udp)
+    if fault == "udp_disabled":
+        ck = 0
+    udp = udp[:6]+pack("!H", ck ^ (fault == "udp_crc"))+payload
+    options = b"\x01\x01\0\0" if fault == "options" else b""
+    ip = pack("!BBHHHBBH", {"version": 0x65, "ihl": 0x44}.get(fault, 0x45+len(options)//4),
+              0, 20+len(options)+len(udp)+{"ip_length": 20, "inside_pad": 1}.get(fault, 0), serial,
+              {"fragment": 0x2000, "offset": 1, "reserved": 0x8000}.get(fault, 0x4000),
+              0 if fault == "ttl" else 64, 6 if fault == "protocol" else 17, 0)+src+dst+options
+    ip = ip[:10]+pack("!H", internet_sum(ip) ^ (fault == "ip_crc"))+ip[12:]
+    header = bytearray.fromhex("ffffffffffff 020000000001 0800")
+    if fault == "mac_da":
+        header[3] ^= 1
+    if fault == "mac_sa":
+        header[6] |= 1
+    if fault == "type":
+        header[12:] = b"\0\x08"
+    if fault == "vlan":
+        header[12:12] = b"\x81\0\0\x02"
+    frame = (header+ip+udp).ljust(59 if fault == "short" else 60, b"\0")
+    if fault == "pad":
+        frame[-1] = 0x55
+    raw = [int(bit) for b in frame for bit in format(b, "08b")[::-1]]
+    crc = remainder(raw, 32, 0x04c11db7) ^ 0xffffffff
+    fcs = [int(b) for b in format(crc, "032b")]
+    if fault == "fcs":
+        fcs[2] ^= 1
+    if fault == "fcs_order":
+        fcs.reverse()
+    if fault == "bit_order":
+        raw = [b for i in range(0, len(raw), 8) for b in reversed(raw[i:i+8])]
+    prefix = [1, 0]*31 + [1, 1]
+    if fault in ("preamble", "sfd", "first"):
+        prefix[{"preamble": 23, "sfd": 60, "first": 0}[fault]] ^= 1
+    return prefix+raw+fcs
+
+
+def ethernet_capture(c, fault="", *, length=7, loss=0, ppm=0, jitter=0, skew=0,
+                     silence=16*eth.MS, width=100*NS, hold=300*NS, ifg=None):
+    """Schedule a transmitter from go edges. No packets or bits go to the checker."""
+    w = Wave()
+    w.end = c.duration+c.phase
+    w.put("go", 0, 0)
+    def drive(t, pair):
+        for p, v in zip(("tdp", "tdm"), pair):
+            w.put(p, t, v)
+    drive(0, (0, 0))
+    half = SECOND/(20_000_000*(1+ppm/1_000_000))
+    end = idle = 0
+    for serial in range(len(c.requests)+(fault == "extra")):
+        if serial < len(c.requests):
+            delay, high = c.requests[serial]
+            go = delay+(idle if c.after_idle and serial else c.phase)
+            w.put("go", go, 1)
+            w.put("go", go+high, 0)
+            if fault == "missing":
+                continue
+        else:
+            go += 500_000*NS
+        start = go+5000*NS
+        if fault == "interrupted_pulse":
+            drive(start-80*NS, (1, 0))
+        if serial:
+            start = max(start, end+9600*NS) if ifg is None else end+ifg
+        bits = ethernet_bits(serial, fault, length)[loss:]
+        levels = [v for b in bits for v in (1-b, b)]
+        if fault == "center":
+            levels[401] = levels[400]
+        if fault != "idl_polarity":
+            levels.append(1)
+        else:
+            levels.append(0)
+        transition = 0
+        for k, v in enumerate(levels):
+            if k and v == levels[k-1]:
+                continue
+            at = start+round(k*half)
+            if k:
+                transition += 1
+                at += jitter if transition & 1 else -jitter
+            if fault == "jitter" and transition == 200:
+                at += 16667
+            if fault == "both" and transition == 40:
+                drive(at-NS, (1, 1))
+            dt = 18*NS if fault == "skew" and transition == 40 else skew
+            if dt and k:
+                drive(at-dt//2, (0, 0))
+                at += dt//2
+            drive(at, (v, 1-v))
+        end = start+round(2*len(bits)*half)
+        idle = at+hold
+        drive(idle, (0, 0))
+    if fault == "noise":
+        drive(idle+3000*NS, (0, 1))
+        drive(idle+3100*NS, (0, 0))
+    if fault != "no_link":
+        while idle+silence < w.end:
+            pulse = idle+silence
+            drive(pulse, (0, 1) if fault == "negative" else (1, 0))
+            idle = pulse+width
+            if idle <= w.end:
+                drive(idle, (0, 0))
+    return w
+
+
+# Each entry names the rule that must fire, not merely any downstream failure.
+ETH_FAULTS = {
+    "missing": "trigger", "extra": "trigger", "noise": "quiet", "both": "both",
+    "skew": "skew", "fast": "rate", "slow": "rate", "jitter": "jitter",
+    "center": "manchester", "preamble": "preamble", "loss": "preamble", "sfd": "sfd",
+    "bit_order": "fcs", "type": "order", "short": "length", "long": "length",
+    "fcs": "fcs", "fcs_order": "fcs", "mac_da": "address", "mac_sa": "address",
+    "version": "ipv4", "ihl": "ipv4", "ip_length": "ipv4", "ttl": "ipv4",
+    "protocol": "ipv4", "fragment": "ipv4", "offset": "ipv4", "reserved": "ipv4",
+    "ip_source": "ipv4", "unicast": "destination", "ip_crc": "ip_sum",
+    "udp_length": "udp", "inside_pad": "udp", "udp_crc": "udp_sum", "no_pseudo": "udp_sum",
+    "repeat": "data", "empty": "data", "idl_polarity": "tp_idl",
+    "short_idle": "tp_idl", "long_idle": "tp_idl", "negative": "link",
+    "narrow": "link", "wide": "link", "no_link": "interval", "rapid": "interval",
+    "late": "interval", "gap": "ifg",
+}
+
+
+class EthernetTest(unittest.TestCase):
+    def good(self, c, *args, **kwargs):
+        w = ethernet_capture(c, *args, **kwargs)
+        r = eth.check(w, c)
+        self.assertFalse(r.failures())
+        self.assertFalse({k for k in eth.exercised(c) if not r[k].count})
+        return r
+
+    def test_reference_and_mutants(self):
+        single, repeat, link, burst = eth.scenes()
+        for c in eth.scenes():
+            with self.subTest(scene=c.name):
+                self.good(c)
+        self.good(burst, ifg=9600*NS)
+        self.assertEqual(set(ETH_FAULTS.values()), set(eth.IDS))
+        for fault, rule in ETH_FAULTS.items():
+            with self.subTest(fault=fault):
+                c = (link if rule in ("link", "interval") else burst if rule == "ifg"
+                     else repeat if fault == "repeat" else single)
+                kwargs = {
+                    "fast": dict(ppm=1000), "slow": dict(ppm=-1000), "loss": dict(loss=4),
+                    "short_idle": dict(hold=200*NS), "long_idle": dict(hold=700*NS),
+                    "narrow": dict(width=40*NS), "wide": dict(width=250*NS),
+                    "rapid": dict(silence=7*eth.MS), "late": dict(silence=25*eth.MS),
+                    "gap": dict(ifg=9500*NS),
+                }.get(fault, {})
+                failures = eth.check(ethernet_capture(c, fault, **kwargs), c).failures()
+                self.assertIn(rule, failures, failures)
+                self.assertTrue(failures[rule].reason)
+                self.assertIsInstance(failures[rule].time, int)
+
+    def test_legal_extremes_and_wire_order(self):
+        single, repeat, link, _ = eth.scenes()
+        for ppm in (-100, 0, 100):
+            self.good(single, ppm=ppm, jitter=8000, length=1472)
+        for loss in range(4):
+            self.good(single, loss=loss)
+        for kind in ("first", "options", "udp_disabled", "directed", "pad", "vlan", "interrupted_pulse"):
+            self.good(single, kind)
+        for serial in range(3):
+            bits = ethernet_bits(serial)
+            self.assertEqual(remainder(bits[64:], 32, 0x04c11db7), 0xc704dd7b)
+        self.assertEqual({ethernet_bits(i)[-1] for i in range(10)}, {0, 1})
+        self.assertEqual(self.good(repeat, skew=2000).skew_ps, 2000)
+        for duration in (250*NS, 450*NS):
+            self.good(repeat, hold=duration)
+        for silence in (8*eth.MS, 24*eth.MS):
+            self.good(link, silence=silence)
+        for width in (60*NS, 130*NS):
+            self.good(link, width=width)
+
+    def test_peer_follows_real_end_of_frame(self):
+        for c in eth.scenes():
+            for length in (1, 1472) if c.after_idle else (7,):
+                w = ethernet_capture(c, length=length, skew=2000)
+                s = Sim(c.seed)
+                eth.peer(s, c)
+                for pin in eth.LINES:
+                    for t, v in w.events(pin):
+                        s.after(t, s.drive, "dut", pin, v)
+                actual = s.run(w.end)
+                self.assertEqual(actual.events("go"), w.events("go"))
+                self.assertFalse(eth.check(actual, c).failures())
+
+    def test_trace_only_and_incomplete_recording(self):
+        self.assertFalse(any(v.count for v in eth.check(Wave(), eth.Config()).values()))
+        c = eth.Config()
+        w = ethernet_capture(c)
+        w.end = 40000*NS
+        self.assertIn("tp_idl", eth.check(w, c).failures())
+        w = ethernet_capture(c)
+        w.events("tdp").pop(80)
+        self.assertTrue(eth.check(w, c).failures())

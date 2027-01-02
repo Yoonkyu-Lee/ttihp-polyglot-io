@@ -15,6 +15,7 @@ from pathlib import Path
 from random import Random
 import sys
 
+import check_ethernet as ethernet
 import check_i2c as i2c
 import check_spi as spi
 import check_uart as uart
@@ -31,10 +32,11 @@ READY = 2000
 SETUP = 1 * NS
 SILICON = {f"I-{i}" for i in range(34, 42)}
 SILICON_LABEL = "실리콘에서만 잴 수 있음"
-MODULE = {m.Config: m for m in (uart, spi, i2c, usb)}
+MODULE = {m.Config: m for m in (uart, spi, i2c, usb, ethernet)}
 
 # ISA indices, including the drive contribution on bidirectional inputs.
 PINS = {
+    "ethernet": {"tdp": 16, "tdm": 17, "go": 3},
     "usb_device": {"dp": 8, "dm": 9, "pull": 10,
                    "right": 2, "left": 3, "down": 4, "up": 5, "button": 6},
     "uart": {"rx": 2, "tx": 16, "err": 17, "brk": 18},
@@ -46,6 +48,8 @@ PINS = {
 
 
 def settings(mod, c):
+    if mod is ethernet:
+        return "ethernet", {}
     if mod is usb:
         return "usb_device", {}
     if mod is uart:
@@ -95,7 +99,9 @@ def ceiling(ps):
 def phases(mod, c):
     """Keep the original 16-point grid and straddle all four thread slots."""
     offsets = {i * 4 * SECOND // (16 * HZ) for i in range(16)}
-    if mod is usb:
+    if mod is ethernet:
+        event = c.requests[0][0]
+    elif mod is usb:
         # Reset start is relative to attach. Attach crosses the output pad.
         event = 100 * usb.MS + PAD
     elif mod is uart:
@@ -122,6 +128,8 @@ def trials(mod, c, quick):
 
 
 def idle(mod, c):
+    if mod is ethernet:
+        return {"go": 0}
     if mod is usb:
         return {}
     if mod is uart:
@@ -211,6 +219,8 @@ class Board:
 
 def horizon(mod, c):
     # Include the peer's recovery/idle tail and bound a stalled peer.
+    if mod is ethernet:
+        return c.duration+c.phase+c.phase_span
     if mod is uart:
         bits = (len(c.words) + 7) * c.length + c.low + c.tx_break
         return round(bits * max(c.period, c.rx_period)) + 2*(c.phase + c.phase_span)
@@ -239,6 +249,10 @@ def capture(mod, c, program, data, trace=None):
 
 def responses(mod, c, w, report=None):
     worst = {}
+    if mod is ethernet:
+        if report is None:
+            report = mod.check(w, c)
+        return {"go_to_td": report.worst_ps, "td_skew": report.skew_ps}
     if mod is usb:
         if report is None:
             report = mod.check(w, c)
@@ -361,7 +375,8 @@ def maxima(worst, measurements):
         worst[key] = max(value, worst.get(key, 0))
 
 
-def run_scene(mod, c, build=assemble, *, quick=False, pool=None, variant=None, rtl=None):
+def run_scene(mod, c, build=assemble, *, quick=False, pool=None, variant=None, rtl=None,
+              ethernet_source=None):
     role, defines = settings(mod, c)
     cases = list(trials(mod, c, quick))
     row = dict(name=c.name, grade=c.grade, role=role, defines=defines, status="FAIL",
@@ -372,7 +387,7 @@ def run_scene(mod, c, build=assemble, *, quick=False, pool=None, variant=None, r
     try:
         if mod is uart and (c.bits != 8 or c.stop not in (1, 2)):
             raise ValueError("UART firmware contract only supports eight data bits and 1 or 2 stops")
-        path = source(role, variant)
+        path = ethernet_source if mod is ethernet and ethernet_source else source(role, variant)
         row["source"] = path.name
         program, data = build(path, **defines)
         row["words"] = size(program, data)
@@ -428,15 +443,17 @@ def summarize(rows, required, quick=False):
                 missing_required=sorted(set(required) - completed))
 
 
-def quick_scene(c, variant, rtl):
-    return run_scene(MODULE[type(c)], c, quick=True, variant=variant, rtl=rtl)
+def quick_scene(c, variant, rtl, ethernet_source=None):
+    return run_scene(MODULE[type(c)], c, quick=True, variant=variant, rtl=rtl,
+                     ethernet_source=ethernet_source)
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("prefix", nargs="*")
-    parser.add_argument("--grade", choices=(REQUIRED, RECOMMENDED, LIMIT, OPTIONAL, "usb"),
-                        help="USB is opt-in with --grade usb (use --quick for one trial)")
+    parser.add_argument("--grade", choices=(REQUIRED, RECOMMENDED, LIMIT, OPTIONAL, "usb", "ethernet"),
+                        help="USB and Ethernet are opt-in grades (use --quick for one trial)")
+    parser.add_argument("--ethernet-source", type=Path, help="TX assembly file (default fw/ethernet.s)")
     parser.add_argument("--json", action="store_true")
     parser.add_argument("--variant", choices=("port",), help="prefer the role's _port.s when present")
     parser.add_argument("--rtl", action="store_true", help="also replay every sampled clock in Icarus")
@@ -444,13 +461,15 @@ def main(argv=None):
     parser.add_argument("--quick", action="store_true", help="one original phase and seed per scene")
     parser.add_argument("--jobs", type=int, help="worker processes (1 for serial execution)")
     args = parser.parse_args(argv)
+    if args.ethernet_source and args.grade != "ethernet":
+        parser.error("--ethernet-source requires --grade ethernet")
     if args.rtl_rev and not args.rtl:
         parser.error("--rtl-rev requires --rtl")
     if args.jobs is not None and args.jobs < 1:
         parser.error("--jobs must be positive")
     jobs = args.jobs or (1 if args.quick and not args.rtl else min(os.cpu_count() or 1, 12))
-    use_usb = args.grade == "usb"
-    required = set() if use_usb else set(
+    separate = {"usb": usb, "ethernet": ethernet}.get(args.grade)
+    required = set() if separate else set(
         Path(__file__).with_name("required.txt").read_text(encoding="utf8").splitlines())
     rows = []
     if not args.json:
@@ -463,21 +482,23 @@ def main(argv=None):
             rtl = compile_rtl(work, snapshot(work, args.rtl_rev), REGS)
         pool = stack.enter_context(ProcessPoolExecutor(jobs)) if jobs > 1 else None
         selected = []
-        candidates = ((usb, c) for c in usb.scenes()) if use_usb else scenes()
+        candidates = ((separate, c) for c in separate.scenes()) if separate else scenes()
         for mod, c in candidates:
             if c.grade == REQUIRED:
                 required.add(c.name)
             if args.grade and c.grade != args.grade or args.prefix and not c.name.startswith(tuple(args.prefix)):
                 continue
             selected.append(c)
-            if use_usb:
+            if separate:
                 required.add(c.name)
         if pool and args.quick:
             # A one-element map per scene would leave all other workers idle.
-            results = pool.map(quick_scene, selected, repeat(args.variant), repeat(rtl))
+            results = pool.map(quick_scene, selected, repeat(args.variant), repeat(rtl),
+                               repeat(args.ethernet_source))
         else:
             results = (run_scene(MODULE[type(c)], c, quick=args.quick, pool=pool,
-                                 variant=args.variant, rtl=rtl) for c in selected)
+                                 variant=args.variant, rtl=rtl, ethernet_source=args.ethernet_source)
+                       for c in selected)
         for row in results:
             rows.append(row)
             if not args.json:

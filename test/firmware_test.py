@@ -7,7 +7,7 @@ import unittest
 from unittest.mock import patch
 
 import firmware as fw
-from check_test import usb_capture
+from check_test import ethernet_capture, usb_capture
 from firmware import Board, capture, driver, i2c, responses, run_scene, settings, spi, tick, uart
 from model import Model
 from pins import REQUIRED, Wave, X, Z
@@ -38,6 +38,18 @@ def slot_sensitive(*args, **kwargs):
 
 
 class BoardTest(unittest.TestCase):
+    def test_ethernet_go_and_pair(self):
+        # UO resets high. Drive idle, sample PINS in r1 and drive both polarities.
+        m = Model(*image(0x10050000, 0x60000301, 0x52000000, 0x10050001,
+                         0x60000301, 0x10050002, 0x60000301))
+        board = Board(fw.ethernet, fw.ethernet.Config(), m)
+        board.sim.drive("peer", "go", 1)
+        w = board.run(tick(32))
+        self.assertEqual(m.regs[0][1], 8)
+        startup = [(0, 1), (tick(8)+fw.PAD, 0)]
+        self.assertEqual(w.events("tdp"), startup+[(tick(20)+fw.PAD, 1), (tick(28)+fw.PAD, 0)])
+        self.assertEqual(w.events("tdm"), startup+[(tick(28)+fw.PAD, 1)])
+
     def test_usb_attach_and_pins_from_clock_zero(self):
         # WAIT (always) drive uio2 high, then sample all pins.
         for i, pin in enumerate(("right", "left", "down", "up", "button")):
@@ -214,6 +226,54 @@ class BoardTest(unittest.TestCase):
 
 
 class RunnerTest(unittest.TestCase):
+    def test_ethernet_has_a_separate_manifest_and_selectable_source(self):
+        eth = fw.ethernet
+        self.assertFalse(any(m is eth for m, _ in fw.scenes()))
+        self.assertEqual(sum(c.grade == REQUIRED for _, c in fw.scenes()), 129)
+        self.assertEqual(len(list(fw.usb.scenes())), 6)
+        def fake_scene(mod, c, **kwargs):
+            self.assertIs(mod, eth)
+            self.assertEqual(settings(mod, c), ("ethernet", {}))
+            with patch.object(fw, "capture", return_value=ethernet_capture(c)):
+                return run_scene(mod, c, idle, **kwargs)
+        with patch.object(fw, "run_scene", side_effect=fake_scene):
+            for args, names, file in (
+                    ([], [c.name for c in eth.scenes()], "ethernet.s"),
+                    (["ethernet.repeat", "--ethernet-source", "fw/transmit.s"],
+                     ["ethernet.repeat"], "transmit.s"),
+                    (["ethernet.unknown"], [], None)):
+                out = StringIO()
+                with redirect_stdout(out):
+                    rc = fw.main(["--grade", "ethernet", "--quick", "--json", *args])
+                result = json.loads(out.getvalue())
+                self.assertEqual(rc, int(not names), result)
+                self.assertEqual(result["missing_required"], [])
+                self.assertEqual([r["name"] for r in result["scenes"]], names)
+                for row in result["scenes"]:
+                    self.assertEqual(row["source"], file)
+                    self.assertEqual(row["worst_ps"]["td_skew"], 0)
+                    if row["name"] == "ethernet.spacing":
+                        self.assertIn(row["worst_ps"]["go_to_td"], (7300000, 7350000))
+                    else:
+                        self.assertEqual(row["worst_ps"]["go_to_td"], 5000000)
+
+    def test_ethernet_phase_window_and_stalled_transmitter(self):
+        eth = fw.ethernet
+        for c in eth.scenes():
+            attempts = list(fw.trials(eth, c, False))
+            self.assertEqual(len(attempts), 40)
+            slots = set()
+            for a in attempts:
+                t = a.requests[0][0]+a.phase+fw.PAD
+                n = fw.ceiling(t)
+                if tick(n)-t == fw.SETUP//2:
+                    slots.add(n % 4)
+            self.assertEqual(slots, {0, 1, 2, 3})
+        c = replace(eth.Config(), duration=50000000, requests=((10000000, 5000000),))
+        row = run_scene(eth, c, lambda path: image(0x10050000, 0x60000301), quick=True)
+        self.assertEqual((row["status"], row["executed_trials"]), ("FAIL", 1))
+        self.assertIn("trigger", row["reason"])
+
     def test_usb_is_opt_in_and_has_its_own_manifest(self):
         self.assertFalse(any(mod is fw.usb for mod, _ in fw.scenes()))
         self.assertEqual(sum(c.grade == REQUIRED for _, c in fw.scenes()), 129)
