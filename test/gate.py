@@ -15,7 +15,6 @@ import subprocess
 import sys
 import xml.etree.ElementTree as ET
 from collections import Counter
-from fnmatch import fnmatchcase
 from pathlib import Path
 
 PASS, FAIL, MISSING = "PASS", "FAIL", "MISSING"
@@ -27,6 +26,28 @@ PDK = "ihp-sg13cmos5l"
 PDK_VERSION = "e73adb4045731ddec21634146d536380057f6a26"
 MAX_TILES = (8, 4)
 FANOUT_LIMIT = 8  # 자료: default_max_fanout in the PDK's sg13cmos5l_stdcell liberty files
+
+# 의도: the timing target is written here, not taken from the run, so loosening the configuration
+# and the SDC together does not pass.
+CLOCK_HZ, MAX_PERIOD_NS = 60_000_000, 16.667
+MIN_UNCERTAINTY_NS, DERATE, IO_DELAY = 0.25, 0.05, 0.20
+# Liberty files STA must read in each corner, below libs.ref/.
+CORNERS = {f"nom_{cells}": sorted([
+    f"sg13cmos5l_stdcell/lib/sg13cmos5l_stdcell_{cells}.lib",
+    f"sg13cmos5l_io/lib/sg13cmos5l_io_{pads}.lib",
+    f"sg13cmos5l_sram/lib/RM_IHPSG13_1P_1024x32_c2_bm_bist_{srams}.lib",
+    f"sg13cmos5l_sram/lib/RM_IHPSG13_1P_1024x16_c2_bm_bist_{srams}.lib"]) for cells, pads, srams in (
+        ("slow_1p08V_125C", "slow_1p08V_3p0V_125C", "slow_1p08V_125C"),
+        ("typ_1p20V_25C", "typ_1p2V_3p3V_25C", "typ_1p20V_25C"),
+        # 자료: the PDK has no fast SRAM library at -40 C, only at 1.32 V and -55 C.
+        ("fast_1p32V_m40C", "fast_1p32V_3p6V_m40C", "fast_1p32V_m55C"))}
+INPUTS = {"ena", "rst_n", *(f"{p}[{i}]" for p in ("ui_in", "uio_in") for i in range(8))}
+OUTPUTS = {f"{p}[{i}]" for p in ("uo_out", "uio_out", "uio_oe") for i in range(8)}
+# Commands that cannot drop or relax a check, or whose values check_constraints judges.
+SDC_COMMANDS = {
+    "current_design", "create_clock", "set_propagated_clock", "set_clock_transition", "set_clock_uncertainty",
+    "set_timing_derate", "set_input_delay", "set_output_delay", "set_driving_cell", "set_load", "set_max_fanout"}
+ALLOWED_SDC_LINES = set()  # whole lines, as write_sdc prints them; say why next to each
 
 # Items whose metrics must all be exactly 0.
 ZERO_METRICS = {
@@ -73,7 +94,7 @@ CORNER_SLACK_METRICS = {
 CHIP_ITEMS = [
     "metrics_file", "config_file", "gds", "netlist",
     *ZERO_METRICS, "power_grid", "corners", *CORNER_ZERO_METRICS, "max_fanout", *CORNER_SLACK_METRICS,
-    "clock", "unconstrained_paths", "tiles", "commit", "clean_tree",
+    "recovery_removal", "clock", "constraints", "timing_exceptions", "unconstrained_paths", "tiles", "commit", "clean_tree",
     "pdk_version", "librelane_version",
 ]
 
@@ -115,8 +136,6 @@ def judge_slack(value):
 
 def judge_metrics(metrics, keys, judge):
     """keys: [(label, metric name)]. FAIL outranks MISSING."""
-    if not keys:
-        return MISSING, "no STA corners known"
     statuses, shown = set(), []
     for label, key in keys:
         if metrics.get(key) is None:
@@ -159,14 +178,26 @@ def check_artifact(path, looks_valid):
     return PASS, f"{path.name} {len(data)} bytes"
 
 
-def check_corners(config):
-    corners, libs = config.get("STA_CORNERS"), config.get("CELL_LIBS")
-    if not corners or not libs:
-        return [], MISSING, "STA_CORNERS or CELL_LIBS not in resolved.json"
-    unused = [p for p in libs if not any(fnmatchcase(c, p) for c in corners)]
-    if unused:
-        return corners, FAIL, f"cell library corners never analysed: {' '.join(unused)}"
-    return corners, PASS, " ".join(corners)
+def check_corners(run, config):
+    """STA ran in exactly the target corners and read the right libraries in each."""
+    corners = config.get("STA_CORNERS")
+    if not corners:
+        return MISSING, "STA_CORNERS not in resolved.json"
+    if sorted(corners) != sorted(CORNERS):
+        return FAIL, f"expected {' '.join(CORNERS)}, STA_CORNERS is {' '.join(corners)}"
+    step, _, status, detail = find_step(run, "OpenROAD.STAPostPNR")
+    if step is None:
+        return status, detail
+    for corner, expected in CORNERS.items():
+        log = read_text(step / corner / "sta.log")
+        if log is None:
+            return MISSING, f"no sta.log for {corner}"
+        read = sorted(line.removeprefix(f"-corner {corner} ").rpartition(f"/{PDK}/libs.ref/")[2]
+                      for line in re.findall(r"^\+ read_liberty (.*?)\s*$", log, re.M))
+        if read != expected:
+            return FAIL, (f"{corner}: not read: {' '.join(sorted(set(expected) - set(read))) or 'none'}; "
+                          f"unexpected: {' '.join(sorted((Counter(read) - Counter(expected)).elements())) or 'none'}")
+    return PASS, f"{' '.join(CORNERS)}, {len(CORNERS)} x {len(expected)} libraries read"
 
 
 def find_step(run, step_id):
@@ -265,12 +296,24 @@ def check_power_grid(run, config, metrics, name):
     return PASS, f"{' '.join(nets)} connected in {step.name}, layout checked in {layout.name} {note}"
 
 
+def parse_netlist(text):
+    """{instance: cell}, {instance/pin: net}, {net: [instance, once per pin]}"""
+    cells, pins, on_net = {}, {}, {}
+    for cell, inst, body in re.findall(r"^\s*(\w+)\s+\\?(\S+)\s*\(\s*(\..*?)\)\s*;", text, re.S | re.M):
+        cells[inst] = cell
+        for pin, nets in re.findall(r"\.(\w+)\s*\(([^()]*)\)", body):
+            pins[f"{inst}/{pin}"] = nets.strip()
+            for net in re.split(r"[\s,{}]+", nets):
+                on_net.setdefault(net, []).append(inst)
+    return cells, pins, on_net
+
+
 def check_fanout(run, config, metrics, corners, allowed):
     """Every driver STA reports has no more loads than the limit STA used, antenna diodes left out."""
     metric = "design__max_fanout_violation__count"
     counts = [metrics.get(f"{metric}__corner:{c}") for c in corners]
-    if not corners or not all(map(is_number, [metrics.get(metric), *counts])):
-        return MISSING, f"{metric} or STA corners missing"
+    if not all(map(is_number, [metrics.get(metric), *counts])):
+        return MISSING, f"{metric} missing"
     diode = (config.get("DIODE_CELL") or "").split("/")[0]
     if not diode:
         return MISSING, "DIODE_CELL not in resolved.json"
@@ -289,14 +332,7 @@ def check_fanout(run, config, metrics, corners, allowed):
     if metrics[metric] not in counts:
         return FAIL, f"{metrics[metric]} violations in total, {counts} per corner"
 
-    netlist = read_text(run / "final/nl" / Path(state["nl"].replace("\\", "/")).name)
-    cells, pins, on_net = {}, {}, {}
-    for cell, inst, body in re.findall(r"^\s*(\w+)\s+\\?(\S+)\s*\(\s*(\..*?)\)\s*;", netlist, re.S | re.M):
-        cells[inst] = cell
-        for pin, nets in re.findall(r"\.(\w+)\s*\(([^()]*)\)", body):
-            pins[f"{inst}/{pin}"] = nets.strip()
-            for net in re.split(r"[\s,{}]+", nets):
-                on_net.setdefault(net, []).append(inst)
+    cells, pins, on_net = parse_netlist(read_text(run / "final/nl" / Path(state["nl"].replace("\\", "/")).name))
     problems, shown = [], []
     for driver, limit, fanout in sorted(reported):
         sinks = on_net.get(pins.get(driver), [])
@@ -315,26 +351,157 @@ def check_fanout(run, config, metrics, corners, allowed):
                   f"allowed by --fanout-exception: {' '.join(shown) or 'none'}")
 
 
-def check_clock(sdc, config):
-    if sdc is None:
-        return MISSING, "final SDC not found"
-    port, period = config.get("CLOCK_PORT"), config.get("CLOCK_PERIOD")
-    if not port or not is_number(period):
-        return MISSING, "CLOCK_PORT or CLOCK_PERIOD not in resolved.json"
-    clocks = re.findall(r"^\s*create_clock\b.*$", sdc, re.M)
-    for line in clocks:
-        found = re.search(r"-period\s+([\d.]+)", line)
-        if found and re.search(r"get_ports\s+\{?" + re.escape(port) + r"\}?\s*\]", line):
-            actual = float(found[1])
-            ok = actual > 0 and math.isclose(actual, period, rel_tol=1e-4)
-            return PASS if ok else FAIL, f"{port} period={actual} configured={period}"
-    return FAIL, f"no create_clock on port {port} ({len(clocks)} clocks defined)"
+def check_recovery_removal(run):
+    """STA checked recovery and removal at every asynchronous reset in the netlist, and all are met."""
+    step, state, status, detail = find_step(run, "OpenROAD.STAPostPNR")
+    if step is None:
+        return status, detail
+    if not same_view(run, state, "nl"):
+        return FAIL, f"{step.name} saw another or an empty netlist than final/nl"
+    _, pins, _ = parse_netlist(read_text(run / "final/nl" / Path(state["nl"].replace("\\", "/")).name))
+    # 자료: every flip-flop of this library has RESET_B; unused ones hang on a tiehi cell (pin L_HI).
+    tied = {net for pin, net in pins.items() if pin.endswith("/L_HI")} | {"1'b1"}
+    resets = {pin.rpartition("/")[0] for pin, net in pins.items()
+              if pin.rpartition("/")[2] in ("RESET_B", "SET_B") and net not in tied}
+    problems, worst = [], []
+    for corner in CORNERS:
+        for kind, name in (("recovery", "max.rpt"), ("removal", "min.rpt")):
+            text = read_text(step / corner / name)
+            if text is None:
+                return MISSING, f"no {name} for {corner}"
+            slacks = {}
+            for path in re.split(r"^Startpoint: ", text, flags=re.M)[1:]:
+                end = re.search(rf"^Endpoint: (\S+)\s+\({kind} check against", path, re.M)
+                slack = re.search(r"^\s*(-?[\d.]+)\s+slack \((\w+)\)", path, re.M)
+                if end:
+                    # A small violation is printed as "-0.00 slack (VIOLATED)".
+                    value = float(slack[1]) if slack else -math.inf
+                    slacks.setdefault(end[1], []).append(value if slack and slack[2] == "MET" else min(value, -1e-9))
+            where = f"{corner} {kind}"
+            if set(slacks) != resets:
+                problems.append(f"{where} checked at {len(slacks)} of {len(resets)} resets"
+                                f", differs at {' '.join(sorted(set(slacks) ^ resets)[:4])}")
+            problems += [f"{where} {i}={min(s)}" for i, s in sorted(slacks.items()) if min(s) < 0]
+            if slacks:
+                worst.append(f"{where}={min(map(min, slacks.values()))}")
+    if problems:
+        return FAIL, "; ".join(problems)
+    return PASS, f"{len(resets)} asynchronous resets {' '.join(worst)}".rstrip()
+
+
+def read_sdcs(run, name):
+    """{where: SDC commands, one per line}: the final view and what STA wrote back in each corner."""
+    step = find_step(run, "OpenROAD.STAPostPNR")[0]
+    paths = {"final": run / "final" / "sdc" / f"{name}.sdc"}
+    paths |= {c: step / c / "resolved.sdc" if step else None for c in CORNERS}
+    sdcs = {}
+    for where, path in paths.items():
+        text = read_text(path) if path else None
+        lines = [" ".join(line.split()) for line in re.sub(r"\\\r?\n", " ", text or "").splitlines()]
+        sdcs[where] = None if text is None else [line for line in lines if line and not line.startswith("#")]
+    return sdcs
+
+
+def judge_sdcs(sdcs, find_problems, good):
+    """find_problems: commands -> list of texts"""
+    missing = [where for where, lines in sdcs.items() if lines is None]
+    if missing:
+        return MISSING, f"no SDC for {' '.join(missing)}"
+    problems = [f"{where}: {p}" for where, lines in sdcs.items() for p in find_problems(lines)]
+    if problems:
+        return FAIL, "; ".join(problems[:6]) + (f" ({len(problems)} problems)" if len(problems) > 6 else "")
+    return PASS, good
+
+
+def number(text):
+    try:
+        return float(text)
+    except ValueError:
+        return math.nan
+
+
+def clock_period(lines):
+    """Period of the one clock, on port clk, or None."""
+    clocks = [line for line in lines if line.startswith("create_clock")]
+    found = re.fullmatch(r"create_clock -name clk -period (\S+) \[get_ports \{?clk\}?\]", clocks[0]) if clocks else None
+    return number(found[1]) if found and len(clocks) == 1 else None
+
+
+def check_clock(sdcs, config, info):
+    asked = re.findall(r"^\s+clock_hz\s*:\s*[\"']?(\d+)", info or "", re.M)
+    configured = config.get("CLOCK_PERIOD")
+    if not asked or not is_number(configured):
+        return MISSING, "clock_hz not in info.yaml or CLOCK_PERIOD not in resolved.json"
+    if asked != [str(CLOCK_HZ)]:
+        return FAIL, f"info.yaml clock_hz is {' '.join(asked)}, expected {CLOCK_HZ}"
+
+    def problems(lines):
+        period = clock_period(lines)
+        if period is None:
+            return ["not exactly one clock, named clk, on port clk"]
+        found = []
+        if not 0 < period <= MAX_PERIOD_NS:
+            found.append(f"period {period} is not within {MAX_PERIOD_NS} ns")
+        if not math.isclose(period, configured, rel_tol=1e-4):
+            found.append(f"period {period}, CLOCK_PERIOD is {configured}")
+        return found
+    return judge_sdcs(sdcs, problems, f"clk period={configured} limit={MAX_PERIOD_NS}")
+
+
+def check_constraints(sdcs):
+    """Uncertainty, derates and I/O delays are no looser than the target."""
+    def problems(lines):
+        period, found, seen = clock_period(lines) or math.nan, [], set()
+        if "set_propagated_clock [get_clocks {clk}]" not in lines:
+            found.append("clock not propagated")
+        for line in lines:
+            if line.startswith("set_clock_uncertainty"):
+                form = re.fullmatch(r"set_clock_uncertainty (?:-(setup|hold) )?(\S+) clk", line)
+                ok = form and number(form[2]) >= MIN_UNCERTAINTY_NS
+                seen |= {f"uncertainty {k}" for k in ([form[1]] if form and form[1] else ["setup", "hold"])}
+            elif line.startswith("set_timing_derate"):
+                form = re.fullmatch(r"set_timing_derate -(early|late) (\S+)", line)
+                ok = form and (number(form[2]) <= 1 - DERATE if form[1] == "early" else number(form[2]) >= 1 + DERATE)
+                seen.add(f"derate {form[1]}" if form else "")
+            elif line.startswith(("set_input_delay", "set_output_delay")):
+                # One value serves setup and hold: smaller loosens setup, larger loosens hold.
+                form = re.fullmatch(r"set_(input|output)_delay (\S+) -clock \[get_clocks \{clk\}\] -add_delay "
+                                    r"\[get_ports \{(\S+)\}\]", line)
+                ok = form and math.isclose(number(form[2]), IO_DELAY * period, abs_tol=1e-4)
+                seen.add(f"{form[1]} delay {form[3]}" if form else "")
+            else:
+                continue
+            if not ok:
+                found.append(f"looser than the target or not understood: {line}")
+        expected = {"uncertainty setup", "uncertainty hold", "derate early", "derate late",
+                    *(f"input delay {p}" for p in INPUTS), *(f"output delay {p}" for p in OUTPUTS)}
+        return found + [f"no {e}" for e in sorted(expected - seen)]
+    return judge_sdcs(sdcs, problems, f"uncertainty >= {MIN_UNCERTAINTY_NS}, derate >= {DERATE:.0%}, "
+                                      f"delay {IO_DELAY:.0%} on {len(INPUTS)} inputs and {len(OUTPUTS)} outputs")
+
+
+def check_exceptions(run, config, sdcs):
+    """No SDC command outside the known ones, and nothing that STA reads without writing it back."""
+    status, detail = judge_sdcs(sdcs, lambda lines: [
+        line for line in lines if line not in ALLOWED_SDC_LINES and (line.split()[0] not in SDC_COMMANDS or ";" in line)],
+        f"none, {len(ALLOWED_SDC_LINES)} allowed")
+    if status != PASS:
+        return status, detail
+    if config.get("STA_EXTRA_CORNER_TCL_FILE"):
+        return FAIL, "STA_EXTRA_CORNER_TCL_FILE runs after STA wrote its SDC back"
+    step = find_step(run, "OpenROAD.STAPostPNR")[0]
+    for corner in CORNERS:
+        # write_sdc does not show variables such as sta_recovery_removal_checks_enabled.
+        read = re.findall(r"^\+ read_sdc (.*?)\s*$", read_text(step / corner / "sta.log") or "", re.M)
+        if len(read) != 1 or not read[0].endswith("/librelane/scripts/base.sdc"):
+            return FAIL, f"{corner}: STA read {' '.join(read) or 'no SDC'}, expected LibreLane's base.sdc"
+    return PASS, detail
 
 
 def check_unconstrained(run, corners):
     """Any text OpenSTA prints after the check_setup banner is a complaint."""
     steps = sorted(run.glob("*-openroad-stapostpnr*"), key=lambda p: int(p.name.split("-")[0]))
-    if not steps or not corners:
+    if not steps:
         return MISSING, "no post-PnR STA reports"
     complaints = []
     for corner in corners:
@@ -429,12 +596,10 @@ def run_chip(args):
 
     report.add("power_grid", *check_power_grid(run, config, metrics, name))
 
-    corners, *result = check_corners(config)
-    report.add("corners", *result)
+    corners = list(CORNERS)
+    report.add("corners", *check_corners(run, config))
 
     def per_corner(names):
-        if not corners:
-            return []
         return [pair for n in names for pair in
                 [(f"{n}[total]", n), *((f"{n}[{c}]", f"{n}__corner:{c}") for c in corners)]]
 
@@ -451,8 +616,11 @@ def run_chip(args):
             detail = f"{no_path}: {detail}"
         report.add(item, status, detail)
 
-    sdc = read_text(final / "sdc" / f"{name}.sdc")
-    report.add("clock", *check_clock(sdc, config))
+    report.add("recovery_removal", *check_recovery_removal(run))
+    sdcs = read_sdcs(run, name)
+    report.add("clock", *check_clock(sdcs, config, info))
+    report.add("constraints", *check_constraints(sdcs))
+    report.add("timing_exceptions", *check_exceptions(run, config, sdcs))
     report.add("unconstrained_paths", *check_unconstrained(run, corners))
     report.add("tiles", *check_tiles(info))
     report.add("commit", *check_commit(repo, load_json(final / "commit_id.json")[0].get("commit")))
@@ -467,10 +635,6 @@ def run_chip(args):
     report.add("librelane_version", *check_same(LIBRELANE_VERSION, {
         "pdk.json": pdk.get("FLOW_VERSION"), "resolved.json": meta.get("librelane_version")}))
 
-    exceptions = Counter(re.findall(
-        r"^\s*(set_false_path|set_multicycle_path|set_clock_groups|set_disable_timing"
-        r"|set_max_delay|set_min_delay)\b", sdc or "", re.M))
-    print(f"NOTE    timing exceptions in SDC, not judged: {dict(exceptions) or 'none'}")
     print("NOTE    not covered here: KLayout DRC, Tiny Tapeout precheck, gate-level simulation")
     return report.finish()
 
