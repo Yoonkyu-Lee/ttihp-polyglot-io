@@ -232,6 +232,7 @@ class FirmwareTest(unittest.TestCase):
             "i2c_target": [dict(ADDR=0x50, RATE=r) for r in (100000, 400000)],
             "i2c_controller": [dict(ADDR=0x50, RATE=r) | own for r in (100000, 400000)
                                for own in ({}, {"OWN": 0x42})],
+            "usb_device": [{}],
         }
         settings |= {name + "_port": settings[name] for name in ("uart", "spi_target", "spi_controller")}
         folder = os.path.dirname(os.path.abspath(__file__))
