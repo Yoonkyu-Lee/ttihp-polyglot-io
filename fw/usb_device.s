@@ -222,8 +222,8 @@ zero{NAME}:
         resync
         shr r0, r0, 1
         mov r3, 0
-        bnone r0, 1, {NAME}
-        jmp byte{NAME}
+        bany r0, 1, byte{NAME}
+        jmp {NAME}
         .endm
         state k, 0, j
         state j, 1, k
